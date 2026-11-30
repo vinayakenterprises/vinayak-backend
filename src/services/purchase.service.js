@@ -198,13 +198,14 @@ COALESCE(
     try {
       const query = `
       SELECT
-        p.*,
-        v.vendor_name,
-        p.accounts_info->>'sent_for_po_at' AS po_requested_at
+          p.*,
+          v.vendor_name,
+          p.accounts_info->>'sent_for_po_at' AS po_requested_at
       FROM public.purchases p
       LEFT JOIN vendors_data v ON p.vendor_id = v.id
       WHERE p.accounts_info ? 'sent_for_po_at'
-        AND p.accounts_info->>'sent_for_po_at' IS NOT NULL
+          AND p.accounts_info->>'sent_for_po_at' IS NOT NULL
+          AND NOT (p.accounts_info ? 'po_completed_at')
       ORDER BY p.created_at DESC;
     `;
 
@@ -383,7 +384,7 @@ COALESCE(
       // Base conditions
       let whereClause = `
       WHERE p.accounts_info ? 'po_completed_at'
-        AND p.accounts_info->>'po_completed_at' IS NOT NULL
+        AND NULLIF(p.accounts_info->>'po_completed_at', '') IS NOT NULL
     `;
 
       // Optional Search filter
@@ -394,6 +395,7 @@ COALESCE(
           OR p.material ILIKE $${paramIndex}
           OR p.purchased_by ILIKE $${paramIndex}
           OR p.id::text ILIKE $${paramIndex}
+          OR p.accounts_info->'po_information_from_tally'->>'orderno' ILIKE $${paramIndex}
         )
       `;
         queryParams.push(`%${search}%`);
@@ -411,15 +413,18 @@ COALESCE(
       const countResult = await pool.query(countQuery, queryParams);
       const totalItems = parseInt(countResult.rows[0]?.total || 0, 10);
 
-      // 2. Get Paginated Data
+      // 2. Get Paginated Data (p.* placed last so p.id, p.created_at, p.updated_at are NOT overwritten by v)
       const dataQuery = `
-      SELECT p.*, v.*
+      SELECT
+        v.vendor_name,
+        p.*,
+        (p.accounts_info->>'po_completed_at')::timestamp AT TIME ZONE 'UTC' AS po_completed_at_utc
       FROM public.purchases p
       LEFT JOIN public.vendors_data v ON p.vendor_id = v.id
       ${whereClause}
       ORDER BY
         COALESCE(
-          (p.accounts_info->>'po_completed_at')::timestamptz,
+          (p.accounts_info->>'po_completed_at')::timestamp AT TIME ZONE 'UTC',
           p.created_at
         ) DESC,
         p.id DESC
