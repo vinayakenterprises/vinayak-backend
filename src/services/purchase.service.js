@@ -1180,6 +1180,7 @@ COALESCE(
     rate,
     balance,
     status,
+    documents,
     user,
   }) => {
     const client = await pool.connect();
@@ -1210,35 +1211,70 @@ COALESCE(
       const finalStatus = status || "Complete";
 
       // 3. Insert into public.material_received_information
+      // const insertQuery = `
+      //   INSERT INTO public.material_received_information (
+      //     purchase_id,
+      //     rate,
+      //     status,
+      //     geo_tagged_images,
+      //     material_received_qty_mt,
+      //     balance,
+      //     material_received_planned_date,
+      //     material_received_actual_date,
+      //     created_at
+      //   ) VALUES (
+      //     $1, $2, $3, $4, $5, $6,
+      //     COALESCE($7::timestamptz, CURRENT_TIMESTAMP),
+      //     COALESCE($8::timestamptz, CURRENT_TIMESTAMP),
+      //     CURRENT_TIMESTAMP
+      //   )
+      //   RETURNING *
+      // `;
+      // const insertValues = [
+      //   purchaseId,
+      //   parsedRate,
+      //   finalStatus,
+      //   JSON.stringify(geo_tagged_images),
+      //   parsedQty,
+      //   parsedBalance,
+      //   material_receive_date_planned || null,
+      //   material_receive_date_actual || null,
+      // ];
+      // await client.query(insertQuery, insertValues);
+
       const insertQuery = `
-        INSERT INTO public.material_received_information (
-          purchase_id,
-          rate,
-          status,
-          geo_tagged_images,
-          material_received_qty_mt,
-          balance,
-          material_received_planned_date,
-          material_received_actual_date,
-          created_at
-        ) VALUES (
-          $1, $2, $3, $4, $5, $6,
-          COALESCE($7::timestamptz, CURRENT_TIMESTAMP),
-          COALESCE($8::timestamptz, CURRENT_TIMESTAMP),
-          CURRENT_TIMESTAMP
-        )
-        RETURNING *
-      `;
+   INSERT INTO public.material_received_information (
+    purchase_id,
+    rate,
+    status,
+    geo_tagged_images,
+    documents,
+    material_received_qty_mt,
+    balance,
+    material_received_planned_date,
+    material_received_actual_date,
+    created_at
+  ) VALUES (
+    $1, $2, $3, $4, $5, $6, $7,
+    COALESCE($8::timestamptz, CURRENT_TIMESTAMP),
+    COALESCE($9::timestamptz, CURRENT_TIMESTAMP),
+    CURRENT_TIMESTAMP
+  )
+  RETURNING *
+`;
+
       const insertValues = [
         purchaseId,
         parsedRate,
         finalStatus,
         JSON.stringify(geo_tagged_images),
+        JSON.stringify(documents || {}),
         parsedQty,
         parsedBalance,
         material_receive_date_planned || null,
         material_receive_date_actual || null,
       ];
+
       await client.query(insertQuery, insertValues);
 
       // 4. Update order status in public.purchases
@@ -1274,6 +1310,7 @@ COALESCE(
           m.geo_tagged_images->>'loaded_vehicle_image_url' AS loaded_vehicle_image_url,
           m.geo_tagged_images->>'driver_photo_url' AS driver_photo_url,
           m.geo_tagged_images,
+          m.documents,
           m.quality_information,
           m.created_at
         FROM public.material_received_information m
