@@ -100,7 +100,7 @@ class PurchaseService {
   // getPurchases = async () => {
   //   try {
   //     const query = `
-  //       SELECT 
+  //       SELECT
   //         p.id,
   //         p.purchase_type,
   //         p.vendor_id,
@@ -127,7 +127,7 @@ class PurchaseService {
   //     throw err;
   //   }
   // };
- getPurchases = async () => {
+  getPurchases = async () => {
     try {
       const query = `
         SELECT 
@@ -216,7 +216,7 @@ COALESCE(
     }
   };
 
-  completePOCreationFromTally = async (data) => {
+  completePOCreationFromTally = async (data, poPdfFile = null) => {
     const client = await pool.connect();
 
     try {
@@ -245,18 +245,17 @@ COALESCE(
       }
 
       const existingAccountsInfo = crnData.rows[0].accounts_info || {};
-
       const existingPO = existingAccountsInfo.po_information_from_tally;
 
-      // Helper to normalize objects for comparison
-      const normalize = (obj, ignoreGuid = false) => {
+      // Normalize objects for comparison (ignores guid & previously saved S3 URL)
+      const normalize = (obj, ignoreVolatileKeys = false) => {
         if (Array.isArray(obj)) {
           return obj.map((item) => normalize(item));
         }
 
         if (obj !== null && typeof obj === "object") {
           return Object.keys(obj)
-            .filter((key) => !(ignoreGuid && key === "guid"))
+            .filter((key) => !(ignoreVolatileKeys && (key === "guid" || key === "pdf_url")))
             .sort()
             .reduce((result, key) => {
               result[key] = normalize(obj[key]);
@@ -267,8 +266,21 @@ COALESCE(
         return obj;
       };
 
+      const companyName = process.env.COMPANY_NAME || "default-company";
+      const s3FolderPath = `${companyName}/purchase-orders/${crn}/accounts/po-document`;
+
       // Case 1: New PO creation
       if (!existingPO) {
+        let pdfUrl = null;
+        if (poPdfFile) {
+          pdfUrl = await uploadFileToS3(poPdfFile, s3FolderPath);
+        }
+
+        const finalPoData = {
+          ...poData,
+          ...(pdfUrl && { pdf_url: pdfUrl }),
+        };
+
         const query = `
         UPDATE public.purchases
         SET
@@ -288,7 +300,7 @@ COALESCE(
         RETURNING *;
       `;
 
-        const result = await client.query(query, [crn, JSON.stringify(poData)]);
+        const result = await client.query(query, [crn, JSON.stringify(finalPoData)]);
 
         await client.query("COMMIT");
 
@@ -299,11 +311,11 @@ COALESCE(
         };
       }
 
-      // Compare existing and incoming PO data, ignoring guid
+      // Compare existing and incoming PO data before uploading to S3
       const existingData = JSON.stringify(normalize(existingPO, true));
       const incomingData = JSON.stringify(normalize(poData, true));
 
-      // Case 2: No changes
+      // Case 2: No changes -> skip S3 upload completely
       if (existingData === incomingData) {
         await client.query("COMMIT");
 
@@ -314,7 +326,17 @@ COALESCE(
         };
       }
 
-      // Case 3: Existing PO has changes, update it
+      // Case 3: Existing PO has changes -> upload new PDF if provided, else retain existing URL
+      let pdfUrl = existingPO.pdf_url || null;
+      if (poPdfFile) {
+        pdfUrl = await uploadFileToS3(poPdfFile, s3FolderPath);
+      }
+
+      const finalPoData = {
+        ...poData,
+        ...(pdfUrl && { pdf_url: pdfUrl }),
+      };
+
       const updateQuery = `
       UPDATE public.purchases
       SET
@@ -334,7 +356,7 @@ COALESCE(
       RETURNING *;
     `;
 
-      const updateResult = await client.query(updateQuery, [crn, JSON.stringify(poData)]);
+      const updateResult = await client.query(updateQuery, [crn, JSON.stringify(finalPoData)]);
 
       await client.query("COMMIT");
 
@@ -345,9 +367,7 @@ COALESCE(
       };
     } catch (err) {
       await client.query("ROLLBACK");
-
       console.error("Error in completing PO creation from Tally:", err.message);
-
       throw err;
     } finally {
       client.release();
@@ -1036,7 +1056,7 @@ COALESCE(
   // getReplacementMaterialData = async () => {
   //   try {
   //     const query = `
-  //     SELECT 
+  //     SELECT
   //       m.id,
   //       m.purchase_id,
   //       m.rate,
@@ -1068,9 +1088,9 @@ COALESCE(
   //   }
   // };
 
-getDEOReplacementOrders = async () => {
-  try {
-    const query = `
+  getDEOReplacementOrders = async () => {
+    try {
+      const query = `
       SELECT
         m.id,
         m.id AS receiving_id,
@@ -1102,17 +1122,17 @@ getDEOReplacementOrders = async () => {
       ORDER BY m.created_at DESC, m.id DESC
     `;
 
-    const { rows } = await pool.query(query);
-    return rows;
-  } catch (err) {
-    console.error("Error fetching DEO replacement orders:", err.message);
-    throw err;
-  }
-};
+      const { rows } = await pool.query(query);
+      return rows;
+    } catch (err) {
+      console.error("Error fetching DEO replacement orders:", err.message);
+      throw err;
+    }
+  };
 
-getDEOReplacementOrderHistory = async () => {
-  try {
-    const query = `
+  getDEOReplacementOrderHistory = async () => {
+    try {
+      const query = `
       SELECT
         m.id,
         m.id AS receiving_id,
@@ -1141,13 +1161,13 @@ getDEOReplacementOrderHistory = async () => {
       ORDER BY m.created_at DESC, m.id DESC
     `;
 
-    const { rows } = await pool.query(query);
-    return rows;
-  } catch (err) {
-    console.error("Error fetching DEO replacement order history:", err.message);
-    throw err;
-  }
-};
+      const { rows } = await pool.query(query);
+      return rows;
+    } catch (err) {
+      console.error("Error fetching DEO replacement order history:", err.message);
+      throw err;
+    }
+  };
 
   addMaterialReceiveEntry = async ({
     purchaseId,
@@ -1160,6 +1180,7 @@ getDEOReplacementOrderHistory = async () => {
     rate,
     balance,
     status,
+    documents,
     user,
   }) => {
     const client = await pool.connect();
@@ -1190,35 +1211,70 @@ getDEOReplacementOrderHistory = async () => {
       const finalStatus = status || "Complete";
 
       // 3. Insert into public.material_received_information
+      // const insertQuery = `
+      //   INSERT INTO public.material_received_information (
+      //     purchase_id,
+      //     rate,
+      //     status,
+      //     geo_tagged_images,
+      //     material_received_qty_mt,
+      //     balance,
+      //     material_received_planned_date,
+      //     material_received_actual_date,
+      //     created_at
+      //   ) VALUES (
+      //     $1, $2, $3, $4, $5, $6,
+      //     COALESCE($7::timestamptz, CURRENT_TIMESTAMP),
+      //     COALESCE($8::timestamptz, CURRENT_TIMESTAMP),
+      //     CURRENT_TIMESTAMP
+      //   )
+      //   RETURNING *
+      // `;
+      // const insertValues = [
+      //   purchaseId,
+      //   parsedRate,
+      //   finalStatus,
+      //   JSON.stringify(geo_tagged_images),
+      //   parsedQty,
+      //   parsedBalance,
+      //   material_receive_date_planned || null,
+      //   material_receive_date_actual || null,
+      // ];
+      // await client.query(insertQuery, insertValues);
+
       const insertQuery = `
-        INSERT INTO public.material_received_information (
-          purchase_id,
-          rate,
-          status,
-          geo_tagged_images,
-          material_received_qty_mt,
-          balance,
-          material_received_planned_date,
-          material_received_actual_date,
-          created_at
-        ) VALUES (
-          $1, $2, $3, $4, $5, $6,
-          COALESCE($7::timestamptz, CURRENT_TIMESTAMP),
-          COALESCE($8::timestamptz, CURRENT_TIMESTAMP),
-          CURRENT_TIMESTAMP
-        )
-        RETURNING *
-      `;
+   INSERT INTO public.material_received_information (
+    purchase_id,
+    rate,
+    status,
+    geo_tagged_images,
+    documents,
+    material_received_qty_mt,
+    balance,
+    material_received_planned_date,
+    material_received_actual_date,
+    created_at
+  ) VALUES (
+    $1, $2, $3, $4, $5, $6, $7,
+    COALESCE($8::timestamptz, CURRENT_TIMESTAMP),
+    COALESCE($9::timestamptz, CURRENT_TIMESTAMP),
+    CURRENT_TIMESTAMP
+  )
+  RETURNING *
+`;
+
       const insertValues = [
         purchaseId,
         parsedRate,
         finalStatus,
         JSON.stringify(geo_tagged_images),
+        JSON.stringify(documents || {}),
         parsedQty,
         parsedBalance,
         material_receive_date_planned || null,
         material_receive_date_actual || null,
       ];
+
       await client.query(insertQuery, insertValues);
 
       // 4. Update order status in public.purchases
@@ -1254,6 +1310,7 @@ getDEOReplacementOrderHistory = async () => {
           m.geo_tagged_images->>'loaded_vehicle_image_url' AS loaded_vehicle_image_url,
           m.geo_tagged_images->>'driver_photo_url' AS driver_photo_url,
           m.geo_tagged_images,
+          m.documents,
           m.quality_information,
           m.created_at
         FROM public.material_received_information m
