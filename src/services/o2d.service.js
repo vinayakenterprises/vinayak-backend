@@ -377,33 +377,50 @@ class O2dService {
     }
   }
 
+  // async createNewCustomerProfile(customerData) {
+  //   const {
+  //     customer_type,
+  //     company_name,
+  //     customer_id, // Note: Handled as a string based on your schema
+  //     address,
+  //     state,
+  //     region,
+  //     contact_person,
+  //     contact_number,
+  //     status,
+  //     child_companies, // Expected to be an array of strings
+  //   } = customerData;
+
+  //   const query = `
+  //     INSERT INTO public.customers (
+  //       customer_type, company_name, customer_id, address, state,
+  //       region, contact_person, contact_number, status, child_companies
+  //     ) VALUES (
+  //       $1, $2, $3, $4, $5, $6, $7, $8, $9, $10
+  //     ) RETURNING *;
+  //   `;
+
+  //   const values = [
+  //     customer_type,
+  //     company_name,
+  //     customer_id,
+  //     address,
+  //     state,
+  //     region,
+  //     contact_person,
+  //     contact_number,
+  //     status,
+  //     child_companies,
+  //   ];
+
+  //   const { rows } = await pool.query(query, values);
+  //   return rows[0];
+  // }
+
   async createNewCustomerProfile(customerData) {
     const {
       customer_type,
       company_name,
-      customer_id, // Note: Handled as a string based on your schema
-      address,
-      state,
-      region,
-      contact_person,
-      contact_number,
-      status,
-      child_companies, // Expected to be an array of strings
-    } = customerData;
-
-    const query = `
-      INSERT INTO public.customers (
-        customer_type, company_name, customer_id, address, state, 
-        region, contact_person, contact_number, status, child_companies
-      ) VALUES (
-        $1, $2, $3, $4, $5, $6, $7, $8, $9, $10
-      ) RETURNING *;
-    `;
-
-    const values = [
-      customer_type,
-      company_name,
-      customer_id,
       address,
       state,
       region,
@@ -411,6 +428,53 @@ class O2dService {
       contact_number,
       status,
       child_companies,
+      crm,
+      credit_limit,
+      sales_person,
+      temp_remaining_credit_limit,
+    } = customerData;
+
+    const query = `
+    INSERT INTO public.customers (
+      customer_type,
+      company_name,
+      address,
+      state,
+      region,
+      contact_person,
+      contact_number,
+      status,
+      create_at,
+      updated_at,
+      child_companies,
+      crm,
+      credit_limit,
+      sales_person,
+      is_deleted,
+      temp_remaining_credit_limit
+    ) VALUES (
+      $1, $2, $3, $4, $5, $6, $7, $8,
+      NOW(), NOW(), $9, $10, $11, $12, FALSE, $13
+    )
+      RETURNING
+    *,
+    to_json(child_companies) AS child_companies
+  `;
+
+    const values = [
+      customer_type,
+      company_name,
+      address,
+      state,
+      region,
+      contact_person,
+      contact_number,
+      status,
+      child_companies,
+      crm ?? null,
+      Number(credit_limit) || 0,
+      sales_person ?? null,
+      temp_remaining_credit_limit ?? null,
     ];
 
     const { rows } = await pool.query(query, values);
@@ -584,9 +648,7 @@ class O2dService {
 
       const value = Number(temp_remaining_credit_limit);
       if (!Number.isFinite(value)) {
-        throw new BadRequestError(
-          "Temporary remaining credit limit must be a valid number."
-        );
+        throw new BadRequestError("Temporary remaining credit limit must be a valid number.");
       }
       tempRemainingCreditLimit = value;
     }
@@ -7274,33 +7336,31 @@ class O2dService {
 
       const { rows } = await pool.query(query, values);
 
-const notificationFields = [
-  "actual_delivery_timestamp",
-  "delivery_status",
-  "weight_difference_in_kg",
-  "settlement",
-  "quality_confirmation_status",
-  "quality_confirmation_timestamp",
-];
+      const notificationFields = [
+        "actual_delivery_timestamp",
+        "delivery_status",
+        "weight_difference_in_kg",
+        "settlement",
+        "quality_confirmation_status",
+        "quality_confirmation_timestamp",
+      ];
 
-const hasRelevantChanges = notificationFields.some(
-  (field) => deliveryPayload[field] !== undefined
-);
+      const hasRelevantChanges = notificationFields.some(
+        (field) => deliveryPayload[field] !== undefined
+      );
 
-if (rows.length > 0 && hasRelevantChanges) {
-  const savedSettlement = rows[0].delivery_and_weight?.settlement;
+      if (rows.length > 0 && hasRelevantChanges) {
+        const savedSettlement = rows[0].delivery_and_weight?.settlement;
 
-  const settlementLabel =
-    savedSettlement === "order cancel"
-      ? "Order Cancel"
-      : savedSettlement || "Not set";
+        const settlementLabel =
+          savedSettlement === "order cancel" ? "Order Cancel" : savedSettlement || "Not set";
 
-  await sendNotificationToAccountsTeam(
-    id,
-    `Delivery, weight or settlement updated for Order ID: ${id}. Selected Settlement: ${settlementLabel}.`,
-    "delivery_weight_quality_updated_notification_to_accounts"
-  );
-}
+        await sendNotificationToAccountsTeam(
+          id,
+          `Delivery, weight or settlement updated for Order ID: ${id}. Selected Settlement: ${settlementLabel}.`,
+          "delivery_weight_quality_updated_notification_to_accounts"
+        );
+      }
       return rows.length ? rows[0] : null;
     } catch (error) {
       console.error("error in updating delivery and weight information: ", error);
