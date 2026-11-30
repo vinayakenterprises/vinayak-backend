@@ -144,29 +144,32 @@ class PurchaseService {
           p.payment_terms,
           p.purchased_by,
           p.remarks,
+          p.accounts_info,
+          p.accounts_info->'po_information_from_tally'->>'orderno' AS po_order_no,
+          p.accounts_info->'po_information_from_tally'->>'pdf_url' AS po_pdf_url,
           p.created_at,
           p.updated_at,
 
-COALESCE(
-  (
-    SELECT json_agg(
-      json_build_object(
-        'receiving_id', m.id,
-        'purchase_id', m.purchase_id,
-        'receiving_status', m.status,
-        'received_quantity_mt', m.material_received_qty_mt,
-        'received_date', m.material_received_actual_date,
-        'quality_information', m.quality_information
-      )
-      ORDER BY m.created_at DESC
-    )
-    FROM public.material_received_information m
-    WHERE m.purchase_id = p.id
-      AND m.quality_information->>'status' = 'Not Okay'
-      AND m.quality_information->'not_okay_details'->>'replacement_raised' = 'true'
-  ),
-  '[]'::json
-) AS replacement_entries
+          COALESCE(
+            (
+              SELECT json_agg(
+                json_build_object(
+                  'receiving_id', m.id,
+                  'purchase_id', m.purchase_id,
+                  'receiving_status', m.status,
+                  'received_quantity_mt', m.material_received_qty_mt,
+                  'received_date', m.material_received_actual_date,
+                  'quality_information', m.quality_information
+                )
+                ORDER BY m.created_at DESC
+              )
+              FROM public.material_received_information m
+              WHERE m.purchase_id = p.id
+                AND m.quality_information->>'status' = 'Not Okay'
+                AND m.quality_information->'not_okay_details'->>'replacement_raised' = 'true'
+            ),
+            '[]'::json
+          ) AS replacement_entries
 
         FROM public.purchases p
         LEFT JOIN public.vendors_data v ON p.vendor_id = v.id
