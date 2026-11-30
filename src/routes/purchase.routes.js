@@ -20,7 +20,11 @@ router.get("/get-purchases", authMiddleware, purchaseController.getPurchases);
 
 router.get("/get-po-creation-requests", authMiddleware, purchaseController.getPOCreationRequests);
 
-router.post("/complete-po-creation-from-tally", purchaseController.completePOCreationFromTally);
+router.post(
+  "/complete-po-creation-from-tally",
+  upload.single("po_pdf"),
+  purchaseController.completePOCreationFromTally
+);
 
 router.post(
   "/completed-po-from-tally",
@@ -70,11 +74,7 @@ router.post(
 //   purchaseController.getReplacementMaterialData
 // );
 
-router.post(
-  "/deo-replacement-orders",
-  authMiddleware,
-  purchaseController.getDEOReplacementOrders
-);
+router.post("/deo-replacement-orders", authMiddleware, purchaseController.getDEOReplacementOrders);
 
 router.post(
   "/deo-replacement-order-history",

@@ -88,8 +88,17 @@ class PurchaseController {
 
   completePOCreationFromTally = async (req, res, next) => {
     try {
-      const result = await purchaseService.completePOCreationFromTally(req.body);
-      return res.status(HTTP_STATUS.OK).json(result);
+      // Support either flat multipart fields or a JSON-stringified `po_data` field
+      let payload = { ...req.body };
+      if (typeof req.body.po_data === "string") {
+        const parsedPoData = JSON.parse(req.body.po_data);
+        const { po_data, ...rest } = payload;
+        payload = { ...rest, ...parsedPoData };
+      }
+
+      const result = await purchaseService.completePOCreationFromTally(payload, req.file);
+
+      return res.status(result.statusCode || HTTP_STATUS.OK).json(result);
     } catch (err) {
       next(err);
     }

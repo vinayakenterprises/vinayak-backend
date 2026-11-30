@@ -198,13 +198,14 @@ COALESCE(
     try {
       const query = `
       SELECT
-        p.*,
-        v.vendor_name,
-        p.accounts_info->>'sent_for_po_at' AS po_requested_at
+          p.*,
+          v.vendor_name,
+          p.accounts_info->>'sent_for_po_at' AS po_requested_at
       FROM public.purchases p
       LEFT JOIN vendors_data v ON p.vendor_id = v.id
       WHERE p.accounts_info ? 'sent_for_po_at'
-        AND p.accounts_info->>'sent_for_po_at' IS NOT NULL
+          AND p.accounts_info->>'sent_for_po_at' IS NOT NULL
+          AND NOT (p.accounts_info ? 'po_completed_at')
       ORDER BY p.created_at DESC;
     `;
 
@@ -216,7 +217,7 @@ COALESCE(
     }
   };
 
-  completePOCreationFromTally = async (data) => {
+  completePOCreationFromTally = async (data, poPdfFile = null) => {
     const client = await pool.connect();
 
     try {
@@ -245,18 +246,17 @@ COALESCE(
       }
 
       const existingAccountsInfo = crnData.rows[0].accounts_info || {};
-
       const existingPO = existingAccountsInfo.po_information_from_tally;
 
-      // Helper to normalize objects for comparison
-      const normalize = (obj, ignoreGuid = false) => {
+      // Normalize objects for comparison (ignores guid & previously saved S3 URL)
+      const normalize = (obj, ignoreVolatileKeys = false) => {
         if (Array.isArray(obj)) {
           return obj.map((item) => normalize(item));
         }
 
         if (obj !== null && typeof obj === "object") {
           return Object.keys(obj)
-            .filter((key) => !(ignoreGuid && key === "guid"))
+            .filter((key) => !(ignoreVolatileKeys && (key === "guid" || key === "pdf_url")))
             .sort()
             .reduce((result, key) => {
               result[key] = normalize(obj[key]);
@@ -267,8 +267,21 @@ COALESCE(
         return obj;
       };
 
+      const companyName = process.env.COMPANY_NAME || "default-company";
+      const s3FolderPath = `${companyName}/purchase-orders/${crn}/accounts/po-document`;
+
       // Case 1: New PO creation
       if (!existingPO) {
+        let pdfUrl = null;
+        if (poPdfFile) {
+          pdfUrl = await uploadFileToS3(poPdfFile, s3FolderPath);
+        }
+
+        const finalPoData = {
+          ...poData,
+          ...(pdfUrl && { pdf_url: pdfUrl }),
+        };
+
         const query = `
         UPDATE public.purchases
         SET
@@ -288,7 +301,7 @@ COALESCE(
         RETURNING *;
       `;
 
-        const result = await client.query(query, [crn, JSON.stringify(poData)]);
+        const result = await client.query(query, [crn, JSON.stringify(finalPoData)]);
 
         await client.query("COMMIT");
 
@@ -299,11 +312,11 @@ COALESCE(
         };
       }
 
-      // Compare existing and incoming PO data, ignoring guid
+      // Compare existing and incoming PO data before uploading to S3
       const existingData = JSON.stringify(normalize(existingPO, true));
       const incomingData = JSON.stringify(normalize(poData, true));
 
-      // Case 2: No changes
+      // Case 2: No changes -> skip S3 upload completely
       if (existingData === incomingData) {
         await client.query("COMMIT");
 
@@ -314,7 +327,17 @@ COALESCE(
         };
       }
 
-      // Case 3: Existing PO has changes, update it
+      // Case 3: Existing PO has changes -> upload new PDF if provided, else retain existing URL
+      let pdfUrl = existingPO.pdf_url || null;
+      if (poPdfFile) {
+        pdfUrl = await uploadFileToS3(poPdfFile, s3FolderPath);
+      }
+
+      const finalPoData = {
+        ...poData,
+        ...(pdfUrl && { pdf_url: pdfUrl }),
+      };
+
       const updateQuery = `
       UPDATE public.purchases
       SET
@@ -334,7 +357,7 @@ COALESCE(
       RETURNING *;
     `;
 
-      const updateResult = await client.query(updateQuery, [crn, JSON.stringify(poData)]);
+      const updateResult = await client.query(updateQuery, [crn, JSON.stringify(finalPoData)]);
 
       await client.query("COMMIT");
 
@@ -345,9 +368,7 @@ COALESCE(
       };
     } catch (err) {
       await client.query("ROLLBACK");
-
       console.error("Error in completing PO creation from Tally:", err.message);
-
       throw err;
     } finally {
       client.release();
@@ -363,7 +384,7 @@ COALESCE(
       // Base conditions
       let whereClause = `
       WHERE p.accounts_info ? 'po_completed_at'
-        AND p.accounts_info->>'po_completed_at' IS NOT NULL
+        AND NULLIF(p.accounts_info->>'po_completed_at', '') IS NOT NULL
     `;
 
       // Optional Search filter
@@ -374,6 +395,7 @@ COALESCE(
           OR p.material ILIKE $${paramIndex}
           OR p.purchased_by ILIKE $${paramIndex}
           OR p.id::text ILIKE $${paramIndex}
+          OR p.accounts_info->'po_information_from_tally'->>'orderno' ILIKE $${paramIndex}
         )
       `;
         queryParams.push(`%${search}%`);
@@ -391,15 +413,18 @@ COALESCE(
       const countResult = await pool.query(countQuery, queryParams);
       const totalItems = parseInt(countResult.rows[0]?.total || 0, 10);
 
-      // 2. Get Paginated Data
+      // 2. Get Paginated Data (p.* placed last so p.id, p.created_at, p.updated_at are NOT overwritten by v)
       const dataQuery = `
-      SELECT p.*, v.*
+      SELECT
+        v.vendor_name,
+        p.*,
+        (p.accounts_info->>'po_completed_at')::timestamp AT TIME ZONE 'UTC' AS po_completed_at_utc
       FROM public.purchases p
       LEFT JOIN public.vendors_data v ON p.vendor_id = v.id
       ${whereClause}
       ORDER BY
         COALESCE(
-          (p.accounts_info->>'po_completed_at')::timestamptz,
+          (p.accounts_info->>'po_completed_at')::timestamp AT TIME ZONE 'UTC',
           p.created_at
         ) DESC,
         p.id DESC
