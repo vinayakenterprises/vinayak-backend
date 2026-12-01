@@ -286,6 +286,7 @@ class PurchaseController {
         rate,
         balance,
         status,
+        invoice_number,
       } = req.body;
       const files = req.files || {};
 
@@ -352,6 +353,7 @@ class PurchaseController {
         balance,
         status,
         user: req.user,
+        invoice_number,
       });
       return res.status(HTTP_STATUS.OK).json({
         status: "success",

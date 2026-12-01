@@ -1190,6 +1190,7 @@ class PurchaseService {
     status,
     documents,
     user,
+    invoice_number,
   }) => {
     const client = await pool.connect();
     try {
@@ -1251,25 +1252,27 @@ class PurchaseService {
       // await client.query(insertQuery, insertValues);
 
       const insertQuery = `
-   INSERT INTO public.material_received_information (
-    purchase_id,
-    rate,
-    status,
-    geo_tagged_images,
-    documents,
-    material_received_qty_mt,
-    balance,
-    material_received_planned_date,
-    material_received_actual_date,
-    created_at
-  ) VALUES (
-    $1, $2, $3, $4, $5, $6, $7,
-    COALESCE($8::timestamptz, CURRENT_TIMESTAMP),
-    COALESCE($9::timestamptz, CURRENT_TIMESTAMP),
-    CURRENT_TIMESTAMP
-  )
-  RETURNING *
-`;
+        INSERT INTO public.material_received_information (
+          purchase_id,
+          rate,
+          status,
+          geo_tagged_images,
+          documents,
+          material_received_qty_mt,
+          balance,
+          material_received_planned_date,
+          material_received_actual_date,
+          created_at,
+          invoice_no
+        ) VALUES (
+          $1, $2, $3, $4, $5, $6, $7,
+          COALESCE($8::timestamptz, CURRENT_TIMESTAMP),
+          COALESCE($9::timestamptz, CURRENT_TIMESTAMP),
+          CURRENT_TIMESTAMP,
+          $10
+        )
+        RETURNING *
+      `;
 
       const insertValues = [
         purchaseId,
@@ -1281,6 +1284,7 @@ class PurchaseService {
         parsedBalance,
         material_receive_date_planned || null,
         material_receive_date_actual || null,
+        invoice_number || null,
       ];
 
       await client.query(insertQuery, insertValues);
