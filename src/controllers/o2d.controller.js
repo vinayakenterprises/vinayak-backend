@@ -820,6 +820,30 @@ class O2dController {
     }
   };
 
+  saveCrmKpiManualValues = async (req, res, next) => {
+    try {
+      const role = req.user?.role?.toLowerCase();
+      const department = req.user?.department?.toLowerCase();
+
+      if (role !== "admin" || department !== "admin") {
+        return res.status(403).json({
+          status: "fail",
+          message: "Admin access required",
+        });
+      }
+
+      const data = await o2dService.saveCrmKpiManualValues(req.body?.values);
+
+      return res.status(200).json({
+        status: "success",
+        message: "Manual KPI values saved successfully",
+        data,
+      });
+    } catch (error) {
+      next(error);
+    }
+  };
+
   getCrmKpiWeekFreezes = async (req, res, next) => {
     try {
       const role = req.user?.role?.toLowerCase();

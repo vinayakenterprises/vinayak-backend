@@ -400,4 +400,6 @@ router.post("/freeze-crm-kpi-weeks", authMiddleware, o2dController.freezeCrmKpiW
 
 router.post("/defreeze-crm-kpi-weeks", authMiddleware, o2dController.defreezeCrmKpiWeeks);
 
+router.post("/save-crm-kpi-manual-values", authMiddleware, o2dController.saveCrmKpiManualValues);
+
 export default router;
