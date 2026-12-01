@@ -1349,8 +1349,6 @@ class PurchaseService {
       const queryParams = [];
       let paramIndex = 1;
 
-      // Only receipts whose quality status is "Okay"
-      // (rows with NULL/empty quality_information are excluded automatically)
       let whereClause = `
       WHERE mr.quality_information->>'status' = 'Okay'
     `;
@@ -1363,13 +1361,14 @@ class PurchaseService {
           OR p.purchased_by ILIKE $${paramIndex}
           OR mr.id::text ILIKE $${paramIndex}
           OR mr.purchase_id::text ILIKE $${paramIndex}
+          OR COALESCE(mr.invoice_no::text, '') ILIKE $${paramIndex}
+          OR COALESCE(mr.remarks, '') ILIKE $${paramIndex}
         )
       `;
         queryParams.push(`%${search}%`);
         paramIndex++;
       }
 
-      // 1. Total count
       const countQuery = `
       SELECT COUNT(*) AS total
       FROM public.material_received_information mr
@@ -1380,13 +1379,16 @@ class PurchaseService {
       const countResult = await pool.query(countQuery, queryParams);
       const totalItems = parseInt(countResult.rows[0]?.total || 0, 10);
 
-      // 2. Paginated data (mr.* last so receipt id/created_at/status are not overwritten)
       const dataQuery = `
       SELECT
         v.vendor_name,
         p.material,
         p.purchased_by,
         mr.*,
+        COALESCE(mr.cn, 0) AS cn,
+        COALESCE(mr.dn, 0) AS dn,
+        COALESCE(mr.tds, 0) AS tds,
+        COALESCE(mr.payment_history, '[]'::jsonb) AS payment_history,
         NULLIF(mr.quality_information->>'status_updated_at', '')::timestamptz AS quality_status_updated_at
       FROM public.material_received_information mr
       LEFT JOIN public.purchases p ON mr.purchase_id = p.id
@@ -1406,6 +1408,54 @@ class PurchaseService {
       return { rows, totalItems };
     } catch (err) {
       console.error("Error in fetching quality Okay material receipts:", err.message);
+      throw err;
+    }
+  };
+
+  updateMaterialReceiptTds = async ({ id, tds }) => {
+    try {
+      const query = `
+      UPDATE public.material_received_information
+      SET tds = $1
+      WHERE id = $2
+      RETURNING *;
+    `;
+      const { rows } = await pool.query(query, [tds, id]);
+      return rows[0] || null;
+    } catch (err) {
+      console.error("Error updating material receipt TDS:", err.message);
+      throw err;
+    }
+  };
+
+  addMaterialReceiptPayment = async ({ id, paymentEntry }) => {
+    try {
+      const query = `
+      UPDATE public.material_received_information
+      SET payment_history = COALESCE(payment_history, '[]'::jsonb) || $1::jsonb
+      WHERE id = $2
+      RETURNING *;
+    `;
+      const { rows } = await pool.query(query, [JSON.stringify([paymentEntry]), id]);
+      return rows[0] || null;
+    } catch (err) {
+      console.error("Error adding material receipt payment:", err.message);
+      throw err;
+    }
+  };
+
+  updateMaterialReceiptRemarks = async ({ id, remarks }) => {
+    try {
+      const query = `
+      UPDATE public.material_received_information
+      SET remarks = $1
+      WHERE id = $2
+      RETURNING *;
+    `;
+      const { rows } = await pool.query(query, [remarks, id]);
+      return rows[0] || null;
+    } catch (err) {
+      console.error("Error updating material receipt remarks:", err.message);
       throw err;
     }
   };

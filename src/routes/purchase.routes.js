@@ -88,4 +88,22 @@ router.post(
   purchaseController.getQualityOkayMaterialReceipts
 );
 
+router.post(
+  "/material-receipts/:id/tds",
+  authMiddleware,
+  purchaseController.updateMaterialReceiptTds
+);
+
+router.post(
+  "/material-receipts/:id/payment-history",
+  authMiddleware,
+  purchaseController.addMaterialReceiptPayment
+);
+
+router.post(
+  "/material-receipts/:id/remarks",
+  authMiddleware,
+  purchaseController.updateMaterialReceiptRemarks
+);
+
 export default router;
