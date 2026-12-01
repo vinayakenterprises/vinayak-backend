@@ -1338,6 +1338,73 @@ class PurchaseService {
       client.release();
     }
   };
+
+  getQualityOkayMaterialReceipts = async ({ page = 1, pageSize = 10, search = "" }) => {
+    try {
+      const offset = (page - 1) * pageSize;
+      const queryParams = [];
+      let paramIndex = 1;
+
+      // Only receipts whose quality status is "Okay"
+      // (rows with NULL/empty quality_information are excluded automatically)
+      let whereClause = `
+      WHERE mr.quality_information->>'status' = 'Okay'
+    `;
+
+      if (search) {
+        whereClause += `
+        AND (
+          v.vendor_name ILIKE $${paramIndex}
+          OR p.material ILIKE $${paramIndex}
+          OR p.purchased_by ILIKE $${paramIndex}
+          OR mr.id::text ILIKE $${paramIndex}
+          OR mr.purchase_id::text ILIKE $${paramIndex}
+        )
+      `;
+        queryParams.push(`%${search}%`);
+        paramIndex++;
+      }
+
+      // 1. Total count
+      const countQuery = `
+      SELECT COUNT(*) AS total
+      FROM public.material_received_information mr
+      LEFT JOIN public.purchases p ON mr.purchase_id = p.id
+      LEFT JOIN public.vendors_data v ON p.vendor_id = v.id
+      ${whereClause};
+    `;
+      const countResult = await pool.query(countQuery, queryParams);
+      const totalItems = parseInt(countResult.rows[0]?.total || 0, 10);
+
+      // 2. Paginated data (mr.* last so receipt id/created_at/status are not overwritten)
+      const dataQuery = `
+      SELECT
+        v.vendor_name,
+        p.material,
+        p.purchased_by,
+        mr.*,
+        NULLIF(mr.quality_information->>'status_updated_at', '')::timestamptz AS quality_status_updated_at
+      FROM public.material_received_information mr
+      LEFT JOIN public.purchases p ON mr.purchase_id = p.id
+      LEFT JOIN public.vendors_data v ON p.vendor_id = v.id
+      ${whereClause}
+      ORDER BY
+        COALESCE(
+          NULLIF(mr.quality_information->>'status_updated_at', '')::timestamptz,
+          mr.created_at
+        ) DESC,
+        mr.id DESC
+      LIMIT $${paramIndex} OFFSET $${paramIndex + 1};
+    `;
+      queryParams.push(pageSize, offset);
+
+      const { rows } = await pool.query(dataQuery, queryParams);
+      return { rows, totalItems };
+    } catch (err) {
+      console.error("Error in fetching quality Okay material receipts:", err.message);
+      throw err;
+    }
+  };
 }
 
 export default new PurchaseService();
