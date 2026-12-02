@@ -286,6 +286,7 @@ class PurchaseController {
         rate,
         balance,
         status,
+        invoice_number,
       } = req.body;
       const files = req.files || {};
 
@@ -352,6 +353,7 @@ class PurchaseController {
         balance,
         status,
         user: req.user,
+        invoice_number,
       });
       return res.status(HTTP_STATUS.OK).json({
         status: "success",
@@ -478,6 +480,156 @@ class PurchaseController {
       return res.status(HTTP_STATUS.OK).json({
         status: "success",
         data,
+      });
+    } catch (err) {
+      next(err);
+    }
+  };
+
+  getQualityOkayMaterialReceipts = async (req, res, next) => {
+    try {
+      const page = Math.max(1, parseInt(req.body.page || req.query.page, 10) || 1);
+      const pageSize = Math.min(
+        100,
+        Math.max(1, parseInt(req.body.pageSize || req.query.pageSize, 10) || 10)
+      );
+      const search = (req.body.search || req.query.search || "").trim();
+
+      const { rows, totalItems } = await purchaseService.getQualityOkayMaterialReceipts({
+        page,
+        pageSize,
+        search,
+      });
+
+      return res.status(HTTP_STATUS.OK).json({
+        status: "success",
+        data: rows,
+        pagination: {
+          totalItems,
+          totalPages: Math.ceil(totalItems / pageSize) || 1,
+          currentPage: page,
+          pageSize,
+        },
+      });
+    } catch (err) {
+      next(err);
+    }
+  };
+
+  updateMaterialReceiptTds = async (req, res, next) => {
+    try {
+      const id = parseInt(req.params.id, 10);
+      const tds = Number(req.body.tds);
+
+      if (!id || Number.isNaN(id)) {
+        return res.status(HTTP_STATUS.BAD_REQUEST).json({
+          status: "error",
+          message: "Valid material receipt ID is required.",
+        });
+      }
+
+      if (req.body.tds === undefined || req.body.tds === null || Number.isNaN(tds) || tds < 0) {
+        return res.status(HTTP_STATUS.BAD_REQUEST).json({
+          status: "error",
+          message: "TDS must be a valid non-negative number.",
+        });
+      }
+
+      const updated = await purchaseService.updateMaterialReceiptTds({
+        id,
+        tds: Number(tds.toFixed(2)),
+      });
+
+      if (!updated) {
+        return res.status(HTTP_STATUS.NOT_FOUND).json({
+          status: "error",
+          message: "Material receipt not found.",
+        });
+      }
+
+      return res.status(HTTP_STATUS.OK).json({
+        status: "success",
+        data: updated,
+      });
+    } catch (err) {
+      next(err);
+    }
+  };
+
+  addMaterialReceiptPayment = async (req, res, next) => {
+    try {
+      const id = parseInt(req.params.id, 10);
+      const amount = Number(req.body.amount);
+
+      if (!id || Number.isNaN(id)) {
+        return res.status(HTTP_STATUS.BAD_REQUEST).json({
+          status: "error",
+          message: "Valid material receipt ID is required.",
+        });
+      }
+
+      if (Number.isNaN(amount) || amount <= 0) {
+        return res.status(HTTP_STATUS.BAD_REQUEST).json({
+          status: "error",
+          message: "Payment amount must be greater than 0.",
+        });
+      }
+
+      const paymentEntry = {
+        amount: Number(amount.toFixed(2)),
+        paid_at: new Date().toISOString(),
+        added_by: req.user?.username || req.user?.email_id || null,
+      };
+
+      const updated = await purchaseService.addMaterialReceiptPayment({
+        id,
+        paymentEntry,
+      });
+
+      if (!updated) {
+        return res.status(HTTP_STATUS.NOT_FOUND).json({
+          status: "error",
+          message: "Material receipt not found.",
+        });
+      }
+
+      return res.status(HTTP_STATUS.OK).json({
+        status: "success",
+        data: updated,
+      });
+    } catch (err) {
+      next(err);
+    }
+  };
+
+  updateMaterialReceiptRemarks = async (req, res, next) => {
+    try {
+      const id = parseInt(req.params.id, 10);
+
+      if (!id || Number.isNaN(id)) {
+        return res.status(HTTP_STATUS.BAD_REQUEST).json({
+          status: "error",
+          message: "Valid material receipt ID is required.",
+        });
+      }
+
+      const remarks = typeof req.body.remarks === "string" ? req.body.remarks.trim() : "";
+
+      const updated = await purchaseService.updateMaterialReceiptRemarks({
+        id,
+        remarks: remarks || null,
+      });
+
+      if (!updated) {
+        return res.status(HTTP_STATUS.NOT_FOUND).json({
+          status: "error",
+          message: "Material receipt not found.",
+        });
+      }
+
+      return res.status(HTTP_STATUS.OK).json({
+        status: "success",
+        data: updated,
       });
     } catch (err) {
       next(err);

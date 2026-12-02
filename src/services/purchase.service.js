@@ -1190,6 +1190,7 @@ class PurchaseService {
     status,
     documents,
     user,
+    invoice_number,
   }) => {
     const client = await pool.connect();
     try {
@@ -1251,25 +1252,27 @@ class PurchaseService {
       // await client.query(insertQuery, insertValues);
 
       const insertQuery = `
-   INSERT INTO public.material_received_information (
-    purchase_id,
-    rate,
-    status,
-    geo_tagged_images,
-    documents,
-    material_received_qty_mt,
-    balance,
-    material_received_planned_date,
-    material_received_actual_date,
-    created_at
-  ) VALUES (
-    $1, $2, $3, $4, $5, $6, $7,
-    COALESCE($8::timestamptz, CURRENT_TIMESTAMP),
-    COALESCE($9::timestamptz, CURRENT_TIMESTAMP),
-    CURRENT_TIMESTAMP
-  )
-  RETURNING *
-`;
+        INSERT INTO public.material_received_information (
+          purchase_id,
+          rate,
+          status,
+          geo_tagged_images,
+          documents,
+          material_received_qty_mt,
+          balance,
+          material_received_planned_date,
+          material_received_actual_date,
+          created_at,
+          invoice_no
+        ) VALUES (
+          $1, $2, $3, $4, $5, $6, $7,
+          COALESCE($8::timestamptz, CURRENT_TIMESTAMP),
+          COALESCE($9::timestamptz, CURRENT_TIMESTAMP),
+          CURRENT_TIMESTAMP,
+          $10
+        )
+        RETURNING *
+      `;
 
       const insertValues = [
         purchaseId,
@@ -1281,6 +1284,7 @@ class PurchaseService {
         parsedBalance,
         material_receive_date_planned || null,
         material_receive_date_actual || null,
+        invoice_number || null,
       ];
 
       await client.query(insertQuery, insertValues);
@@ -1336,6 +1340,123 @@ class PurchaseService {
       throw err;
     } finally {
       client.release();
+    }
+  };
+
+  getQualityOkayMaterialReceipts = async ({ page = 1, pageSize = 10, search = "" }) => {
+    try {
+      const offset = (page - 1) * pageSize;
+      const queryParams = [];
+      let paramIndex = 1;
+
+      let whereClause = `
+      WHERE mr.quality_information->>'status' = 'Okay'
+    `;
+
+      if (search) {
+        whereClause += `
+        AND (
+          v.vendor_name ILIKE $${paramIndex}
+          OR p.material ILIKE $${paramIndex}
+          OR p.purchased_by ILIKE $${paramIndex}
+          OR mr.id::text ILIKE $${paramIndex}
+          OR mr.purchase_id::text ILIKE $${paramIndex}
+          OR COALESCE(mr.invoice_no::text, '') ILIKE $${paramIndex}
+          OR COALESCE(mr.remarks, '') ILIKE $${paramIndex}
+        )
+      `;
+        queryParams.push(`%${search}%`);
+        paramIndex++;
+      }
+
+      const countQuery = `
+      SELECT COUNT(*) AS total
+      FROM public.material_received_information mr
+      LEFT JOIN public.purchases p ON mr.purchase_id = p.id
+      LEFT JOIN public.vendors_data v ON p.vendor_id = v.id
+      ${whereClause};
+    `;
+      const countResult = await pool.query(countQuery, queryParams);
+      const totalItems = parseInt(countResult.rows[0]?.total || 0, 10);
+
+      const dataQuery = `
+      SELECT
+        v.vendor_name,
+        p.material,
+        p.purchased_by,
+        mr.*,
+        COALESCE(mr.cn, 0) AS cn,
+        COALESCE(mr.dn, 0) AS dn,
+        COALESCE(mr.tds, 0) AS tds,
+        COALESCE(mr.payment_history, '[]'::jsonb) AS payment_history,
+        NULLIF(mr.quality_information->>'status_updated_at', '')::timestamptz AS quality_status_updated_at
+      FROM public.material_received_information mr
+      LEFT JOIN public.purchases p ON mr.purchase_id = p.id
+      LEFT JOIN public.vendors_data v ON p.vendor_id = v.id
+      ${whereClause}
+      ORDER BY
+        COALESCE(
+          NULLIF(mr.quality_information->>'status_updated_at', '')::timestamptz,
+          mr.created_at
+        ) DESC,
+        mr.id DESC
+      LIMIT $${paramIndex} OFFSET $${paramIndex + 1};
+    `;
+      queryParams.push(pageSize, offset);
+
+      const { rows } = await pool.query(dataQuery, queryParams);
+      return { rows, totalItems };
+    } catch (err) {
+      console.error("Error in fetching quality Okay material receipts:", err.message);
+      throw err;
+    }
+  };
+
+  updateMaterialReceiptTds = async ({ id, tds }) => {
+    try {
+      const query = `
+      UPDATE public.material_received_information
+      SET tds = $1
+      WHERE id = $2
+      RETURNING *;
+    `;
+      const { rows } = await pool.query(query, [tds, id]);
+      return rows[0] || null;
+    } catch (err) {
+      console.error("Error updating material receipt TDS:", err.message);
+      throw err;
+    }
+  };
+
+  addMaterialReceiptPayment = async ({ id, paymentEntry }) => {
+    try {
+      const query = `
+      UPDATE public.material_received_information
+      SET payment_history = COALESCE(payment_history, '[]'::jsonb) || $1::jsonb
+      WHERE id = $2
+      RETURNING *;
+    `;
+      const { rows } = await pool.query(query, [JSON.stringify([paymentEntry]), id]);
+      return rows[0] || null;
+    } catch (err) {
+      console.error("Error adding material receipt payment:", err.message);
+      throw err;
+    }
+  };
+
+  updateMaterialReceiptRemarks = async ({ id, remarks }) => {
+    try {
+      const query = `
+      UPDATE public.material_received_information
+      SET remarks = $1
+      WHERE id = $2
+      RETURNING *;
+    `;
+      const { rows } = await pool.query(query, [remarks, id]);
+      return rows[0] || null;
+    } catch (err) {
+      console.error("Error updating material receipt remarks:", err.message);
+      throw err;
     }
   };
 }
