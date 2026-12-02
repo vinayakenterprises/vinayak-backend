@@ -5620,6 +5620,10 @@ class O2dService {
 
   async completeSOGenerationRequestFromTally(id, userId, document_url, sale_order) {
     try {
+      if (typeof document_url !== "string" || !document_url.trim()) {
+        throw new Error("SO order update stopped because the PDF URL is missing.");
+      }
+
       const crmQuery = `
       SELECT c.crm 
       FROM sales_orders so 
