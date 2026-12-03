@@ -554,6 +554,8 @@ class O2dService {
         inputArray = [];
       }
 
+      const isMittaluCompany = (process.env.COMPANY_NAME || "").trim() === "Mittalu Pvt Ltd";
+
       const query = `
       SELECT
         c.*,
@@ -570,9 +572,40 @@ class O2dService {
           COALESCE(
             json_agg(
               json_build_object(
+                'id', so.id,
                 'client_name', so.client_name,
                 'quantity_mt', so.quantity_mt,
-                'expected_delivery_date', so.delivery_date::date
+                'expected_delivery_date', so.delivery_date::date,
+                'due_date', (
+                        SELECT MIN(
+                          CASE
+                            WHEN ci.complaint_status = 'Closed' AND ci.updated_at IS NOT NULL
+                              THEN GREATEST(
+                                source_date.base_date + 10,
+                                ci.updated_at::date + 10
+                              )
+                            ELSE source_date.base_date + 10
+                          END
+                        )
+                        FROM overdue_summary_report osr
+                        LEFT JOIN complaint_info ci
+                          ON ci.sale_order_id = osr.sale_order_id
+                        CROSS JOIN LATERAL (
+                          SELECT CASE
+                            WHEN ${isMittaluCompany ? "TRUE" : "FALSE"}
+                              THEN NULLIF(so.receiving_details ->> 'completion_timestamp', '')::date
+                            ELSE osr.invoice_date::date
+                          END AS base_date
+                        ) source_date
+                        WHERE osr.sale_order_id = so.id
+                          AND osr.is_deleted = false
+                          AND osr.is_collected = false
+                          AND source_date.base_date IS NOT NULL
+                          AND (
+                            ci.sale_order_id IS NULL
+                            OR ci.complaint_status = 'Closed'
+                          )
+                      )
               )
               ORDER BY so.delivery_date NULLS LAST, so.id
             ) FILTER (WHERE so.id IS NOT NULL),
