@@ -34,6 +34,7 @@ class HrService {
     const {
       position_name,
       closing_date,
+      accountability,
       interviewees_appeared = 0,
       offers_given = 0,
       onboarded_candidates = 0,
@@ -121,13 +122,38 @@ class HrService {
     let params;
 
     if (created_at) {
+      // query = `
+      //     INSERT INTO hiring_information
+      //       (position_name, closing_date, interviewees_appeared, offers_given, onboarded_candidates, hiring_status, created_at, history, final_closed_date, job_id, priority)
+      //     VALUES
+      //       ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+      //     RETURNING *;
+      //   `;
+      // params = [
+      //   position_name?.trim(),
+      //   cleanClosingDate,
+      //   interviewees_appeared,
+      //   offers_given,
+      //   onboarded_candidates,
+      //   hiring_status,
+      //   created_at,
+      //   JSON.stringify(initialHistory),
+      //   final_closed_date,
+      //   finalJobId,
+      //   finalPriority,
+      //   accountability ?? null,
+      // ];
+
       query = `
-          INSERT INTO hiring_information 
-            (position_name, closing_date, interviewees_appeared, offers_given, onboarded_candidates, hiring_status, created_at, history, final_closed_date, job_id, priority) 
-          VALUES 
-            ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
-          RETURNING *;
-        `;
+  INSERT INTO hiring_information
+    (position_name, closing_date, interviewees_appeared, offers_given,
+     onboarded_candidates, hiring_status, created_at, history,
+     final_closed_date, job_id, priority, accountability)
+  VALUES
+    ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+  RETURNING *;
+`;
+
       params = [
         position_name?.trim(),
         cleanClosingDate,
@@ -140,15 +166,39 @@ class HrService {
         final_closed_date,
         finalJobId,
         finalPriority,
+        accountability ?? null,
       ];
     } else {
+      // query = `
+      //     INSERT INTO hiring_information
+      //       (position_name, closing_date, interviewees_appeared, offers_given, onboarded_candidates, hiring_status, history, final_closed_date, job_id, priority)
+      //     VALUES
+      //       ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+      //     RETURNING *;
+      //   `;
+      // params = [
+      //   position_name?.trim(),
+      //   cleanClosingDate,
+      //   interviewees_appeared,
+      //   offers_given,
+      //   onboarded_candidates,
+      //   hiring_status,
+      //   JSON.stringify(initialHistory),
+      //   final_closed_date,
+      //   finalJobId,
+      //   finalPriority,
+      // ];
+
       query = `
-          INSERT INTO hiring_information 
-            (position_name, closing_date, interviewees_appeared, offers_given, onboarded_candidates, hiring_status, history, final_closed_date, job_id, priority) 
-          VALUES 
-            ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
-          RETURNING *;
-        `;
+  INSERT INTO hiring_information
+    (position_name, closing_date, interviewees_appeared, offers_given,
+     onboarded_candidates, hiring_status, history, final_closed_date,
+     job_id, priority, accountability)
+  VALUES
+    ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+  RETURNING *;
+`;
+
       params = [
         position_name?.trim(),
         cleanClosingDate,
@@ -160,6 +210,7 @@ class HrService {
         final_closed_date,
         finalJobId,
         finalPriority,
+        accountability ?? null,
       ];
     }
 
@@ -218,6 +269,7 @@ class HrService {
                 job_id,
                 priority,
                 position_name,
+                accountability,
                 closing_date,
                 interviewees_appeared,
                 offers_given,
@@ -285,6 +337,7 @@ class HrService {
           job_id: row.job_id,
           priority: row.priority !== null && row.priority !== undefined ? Number(row.priority) : 3,
           position_name: row.position_name,
+          accountability: row.accountability,
           closing_date: formatToYYYYMMDD(row.closing_date),
           final_closed_date: finalClosedDate,
           interviewees_appeared: interviewees,
@@ -382,6 +435,7 @@ class HrService {
       final_closed_date: inputFinalClosedDate,
       priority,
       job_id,
+      accountability,
     } = recordData;
 
     // Fetch existing record
@@ -553,6 +607,7 @@ class HrService {
         SET 
             position_name = $2,
             closing_date = $3,
+            accountability = $12,
             interviewees_appeared = $4,
             offers_given = $5,
             onboarded_candidates = $6,
@@ -587,6 +642,7 @@ class HrService {
         newFinalClosedDate,
         finalPriority,
         finalJobId,
+        accountability ?? existingRecord.accountability ?? null,
       ]);
 
       if (rows.length === 0) {
@@ -630,13 +686,43 @@ class HrService {
 
       const records = await this.getAllHiringRecords({ startDate, endDate });
 
+      // let total_positions = 0;
+      // let total_closed = 0;
+      // let total_interviewees = 0;
+      // let total_offers = 0;
+      // let total_onboarded = 0;
+
+      // for (const rec of records) {
+      //   if (rec.hiring_status === "Open") {
+      //     total_positions += 1;
+      //     total_interviewees += Number(rec.interviewees_appeared || 0);
+      //     total_offers += Number(rec.offers_given || 0);
+      //     total_onboarded += Number(rec.onboarded_candidates || 0);
+      //   } else if (rec.hiring_status === "Closed") {
+      //     total_closed += 1;
+      //   }
+      // }
+
+      // return {
+      //   total_positions,
+      //   total_closed,
+      //   total_interviewees,
+      //   total_offers,
+      //   total_onboarded,
+      // };
+
       let total_positions = 0;
       let total_closed = 0;
       let total_interviewees = 0;
       let total_offers = 0;
       let total_onboarded = 0;
+      let accountability = [];
 
       for (const rec of records) {
+        if (rec.accountability) {
+          accountability.push(rec.accountability);
+        }
+
         if (rec.hiring_status === "Open") {
           total_positions += 1;
           total_interviewees += Number(rec.interviewees_appeared || 0);
@@ -647,12 +733,15 @@ class HrService {
         }
       }
 
+      accountability = [...new Set(accountability)];
+
       return {
         total_positions,
         total_closed,
         total_interviewees,
         total_offers,
         total_onboarded,
+        accountability,
       };
     } catch (error) {
       console.error("Error in getHiringSummary:", error);

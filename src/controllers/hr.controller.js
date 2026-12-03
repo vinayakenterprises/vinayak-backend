@@ -14,6 +14,7 @@ class HrController {
         final_closed_date,
         priority,
         job_id,
+        accountability,
       } = req.body;
 
       // Determine created_at if selected_month is specified and not 'All'
@@ -41,6 +42,7 @@ class HrController {
         created_at,
         priority: priority !== undefined ? Number(priority) : 3,
         job_id,
+        accountability,
       };
       const hiringRecord = await hrService.createHiringRecord(payload);
 
@@ -117,6 +119,7 @@ class HrController {
         final_closed_date,
         priority,
         job_id,
+        accountability,
       } = req.body;
       const payload = {
         id,
@@ -130,6 +133,7 @@ class HrController {
         final_closed_date,
         priority: priority !== undefined ? Number(priority) : undefined,
         job_id,
+        accountability,
       };
       const hiringRecord = await hrService.updateHiringRecord(payload);
 

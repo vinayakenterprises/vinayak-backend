@@ -4146,13 +4146,23 @@ class O2dService {
   // }
 
   async getCrmKpiPromises() {
+    //   const query = `
+    //   SELECT
+    //     TO_CHAR(week_start, 'DD-MM-YYYY') AS weekstart,
+    //     promised_data AS "promisedData"
+    //   FROM public.crm_kpi_promises
+    //   ORDER BY week_start;
+    // `;
+
     const query = `
-    SELECT
-      TO_CHAR(week_start, 'DD-MM-YYYY') AS weekstart,
-      promised_data AS "promisedData"
-    FROM public.crm_kpi_promises
-    ORDER BY week_start;
-  `;
+  SELECT
+    TO_CHAR(week_start, 'DD-MM-YYYY') AS weekstart,
+    promised_data AS "promisedData",
+    COALESCE("planNew", '{}'::jsonb) AS "planNew",
+    COALESCE("actualNew", '{}'::jsonb) AS "actualNew"
+  FROM public.crm_kpi_promises
+  ORDER BY week_start;
+`;
 
     try {
       const { rows } = await pool.query(query);
@@ -4275,6 +4285,99 @@ class O2dService {
     } catch (error) {
       await client.query("ROLLBACK");
       console.error("Error saving CRM KPI promises:", error);
+      throw error;
+    } finally {
+      client.release();
+    }
+  }
+
+  async saveCrmKpiManualValues(values) {
+    const metricIds = new Set([
+      "otd",
+      "otd_ontime",
+      "delclient",
+      "delfactory",
+      "paycoll",
+      "paycoll_ontime",
+      "total_crm_complaints",
+      "open_complaints",
+      "closed_complaints",
+      "avg_closing_days",
+      "matret",
+      "qty_replaced",
+    ]);
+
+    if (!Array.isArray(values) || values.length === 0) {
+      throw new BadRequestError("At least one KPI update is required.");
+    }
+
+    for (const entry of values) {
+      if (!entry || typeof entry.weekStart !== "string") {
+        throw new BadRequestError("Each update needs a weekStart.");
+      }
+
+      for (const field of ["planNew", "actualNew"]) {
+        const fieldValues = entry[field] || {};
+
+        if (typeof fieldValues !== "object" || Array.isArray(fieldValues)) {
+          throw new BadRequestError(`${field} must be an object.`);
+        }
+
+        for (const [metricId, value] of Object.entries(fieldValues)) {
+          if (!metricIds.has(metricId)) {
+            throw new BadRequestError(`Unknown KPI metric: ${metricId}.`);
+          }
+
+          if (value !== null && (typeof value !== "number" || !Number.isFinite(value))) {
+            throw new BadRequestError(`${field}.${metricId} must be a number or null.`);
+          }
+        }
+      }
+    }
+
+    const client = await pool.connect();
+
+    try {
+      await client.query("BEGIN");
+
+      for (const entry of values) {
+        await client.query(
+          `
+          INSERT INTO public.crm_kpi_promises AS existing (
+            week_start,
+            promised_data,
+            "planNew",
+            "actualNew"
+          )
+          VALUES (
+            $1::date,
+            '{}'::jsonb,
+            $2::jsonb,
+            $3::jsonb
+          )
+          ON CONFLICT (week_start)
+          DO UPDATE SET
+            "planNew" =
+              COALESCE(existing."planNew", '{}'::jsonb)
+              || EXCLUDED."planNew",
+            "actualNew" =
+              COALESCE(existing."actualNew", '{}'::jsonb)
+              || EXCLUDED."actualNew",
+            updated_at = NOW();
+        `,
+          [
+            entry.weekStart,
+            JSON.stringify(entry.planNew || {}),
+            JSON.stringify(entry.actualNew || {}),
+          ]
+        );
+      }
+
+      await client.query("COMMIT");
+
+      return { saved: values.length };
+    } catch (error) {
+      await client.query("ROLLBACK");
       throw error;
     } finally {
       client.release();
@@ -5518,6 +5621,10 @@ class O2dService {
 
   async completeSOGenerationRequestFromTally(id, userId, document_url, sale_order) {
     try {
+      if (typeof document_url !== "string" || !document_url.trim()) {
+        throw new Error("SO order update stopped because the PDF URL is missing.");
+      }
+
       const crmQuery = `
       SELECT c.crm 
       FROM sales_orders so 

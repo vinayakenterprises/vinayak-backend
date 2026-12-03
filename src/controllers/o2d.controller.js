@@ -3,6 +3,7 @@ import config from "../config/env.js";
 import o2dService from "../services/o2d.service.js";
 import uploadFileToS3 from "../utils/helpers/uploadSOToS3.js";
 import uploadPdfToS3 from "../utils/helpers/uploadSOToS3.js";
+import errorLogsService from "../services/errorLogs.service.js";
 
 class O2dController {
   createSaleOrder = async (req, res, next) => {
@@ -820,6 +821,30 @@ class O2dController {
     }
   };
 
+  saveCrmKpiManualValues = async (req, res, next) => {
+    try {
+      const role = req.user?.role?.toLowerCase();
+      const department = req.user?.department?.toLowerCase();
+
+      if (role !== "admin" || department !== "admin") {
+        return res.status(403).json({
+          status: "fail",
+          message: "Admin access required",
+        });
+      }
+
+      const data = await o2dService.saveCrmKpiManualValues(req.body?.values);
+
+      return res.status(200).json({
+        status: "success",
+        message: "Manual KPI values saved successfully",
+        data,
+      });
+    } catch (error) {
+      next(error);
+    }
+  };
+
   getCrmKpiWeekFreezes = async (req, res, next) => {
     try {
       const role = req.user?.role?.toLowerCase();
@@ -1245,6 +1270,17 @@ class O2dController {
         console.log("PDF uploaded to S3: ", pdfUrl);
       }
 
+      if (!pdfUrl) {
+        const message = "SO order was not saved because the PDF was not uploaded to S3.";
+        await errorLogsService.createErrorLog("so-orders-from-tally", message, {
+          pdfFileReceived: Boolean(req.files?.["pdf-file"]?.[0]),
+          salesOrderCount: salesOrdersData.salesOrders.length,
+        });
+        return res.status(400).json({
+          status: "fail",
+          message,
+        });
+      }
       // 4. Pass parsed data and S3 PDF URL to the service
       const updatedOrder = await o2dService.receiveSoOrdersFromTally(salesOrdersData, pdfUrl);
 
