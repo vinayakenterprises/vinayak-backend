@@ -2412,6 +2412,183 @@ class O2dController {
       next(error);
     }
   };
+
+  // CRM Weekly Report Controllers
+
+  getCrmPendingDispatchData = async (req, res, next) => {
+    try {
+      const role = req.user?.role?.toLowerCase();
+      const department = req.user?.department?.toLowerCase();
+
+      if (role !== "admin" || department !== "admin") {
+        return res.status(403).json({
+          status: "fail",
+          message: "Admin access required",
+        });
+      }
+
+      const result = await o2dService.getCrmPendingDispatchData();
+
+      return res.status(200).json({
+        status: "success",
+        message: "CRM pending dispatch data fetched successfully",
+        data: result,
+      });
+    } catch (error) {
+      next(error);
+    }
+  };
+
+  getCrmDelayDispatchDataThisWeek = async (req, res, next) => {
+    try {
+      const role = req.user?.role?.toLowerCase();
+      const department = req.user?.department?.toLowerCase();
+
+      if (role !== "admin" || department !== "admin") {
+        return res.status(403).json({
+          status: "fail",
+          message: "Admin access required",
+        });
+      }
+
+      const { startDate, endDate } = req.query;
+
+      const result = await o2dService.getCrmDelayDispatchDataThisWeek(startDate, endDate);
+
+      return res.status(200).json({
+        status: "success",
+        message: "CRM delay dispatch data fetched successfully",
+        data: result,
+      });
+    } catch (error) {
+      next(error);
+    }
+  };
+
+  getCrmDelayDispatchBacklogDataThisWeek = async (req, res, next) => {
+    try {
+      const role = req.user?.role?.toLowerCase();
+      const department = req.user?.department?.toLowerCase();
+
+      if (role !== "admin" || department !== "admin") {
+        return res.status(403).json({
+          status: "fail",
+          message: "Admin access required",
+        });
+      }
+
+      const { startDate, endDate } = req.query;
+
+      const result = await o2dService.getCrmDelayDispatchBacklogDataThisWeek(startDate, endDate);
+
+      return res.status(200).json({
+        status: "success",
+        message: "CRM delay dispatch data fetched successfully",
+        data: result,
+      });
+    } catch (error) {
+      next(error);
+    }
+  };
+
+  getCrmPendingPaymentsData = async (req, res, next) => {
+    try {
+      const role = req.user?.role?.toLowerCase();
+      const department = req.user?.department?.toLowerCase();
+
+      if (role !== "admin" || department !== "admin") {
+        return res.status(403).json({
+          status: "fail",
+          message: "Admin access required",
+        });
+      }
+
+      const result = await o2dService.getCrmPendingPaymentsData();
+
+      return res.status(200).json({
+        status: "success",
+        message: "CRM pending payments data fetched successfully",
+        data: result,
+      });
+    } catch (error) {
+      next(error);
+    }
+  };
+
+  getCrmPaymentsDelayDataThisWeek = async (req, res, next) => {
+    try {
+      const role = req.user?.role?.toLowerCase();
+      const department = req.user?.department?.toLowerCase();
+
+      if (role !== "admin" || department !== "admin") {
+        return res.status(403).json({
+          status: "fail",
+          message: "Admin access required",
+        });
+      }
+
+      const { startDate, endDate } = req.query;
+      const result = await o2dService.getCrmPaymentsDelayDataThisWeek(startDate, endDate);
+
+      return res.status(200).json({
+        status: "success",
+        message: "CRM payments delay data fetched successfully",
+        data: result,
+      });
+    } catch (error) {
+      next(error);
+    }
+  };
+
+  getCrmComplaintsDataThisWeek = async (req, res, next) => {
+    try {
+      const role = req.user?.role?.toLowerCase();
+      const department = req.user?.department?.toLowerCase();
+
+      if (role !== "admin" || department !== "admin") {
+        return res.status(403).json({
+          status: "fail",
+          message: "Admin access required",
+        });
+      }
+
+      const { startDate, endDate } = req.query;
+      const result = await o2dService.getCrmComplaintsDataThisWeek(startDate, endDate);
+
+      return res.status(200).json({
+        status: "success",
+        message: "CRM complaints data fetched successfully",
+        data: result,
+      });
+    } catch (error) {
+      next(error);
+    }
+  };
+
+  getCrmReplacementsDataThisWeek = async (req, res, next) => {
+    try {
+      const role = req.user?.role?.toLowerCase();
+      const department = req.user?.department?.toLowerCase();
+
+      if (role !== "admin" || department !== "admin") {
+        return res.status(403).json({
+          status: "fail",
+          message: "Admin access required",
+        });
+      }
+
+      const { startDate, endDate } = req.query;
+      const result = await o2dService.getCrmReplacementsDataThisWeek(startDate, endDate);
+
+      return res.status(200).json({
+        status: "success",
+        message: "CRM replacements data fetched successfully",
+        data: result,
+      });
+    } catch (error) {
+      next(error);
+    }
+  };
 }
 
 export default new O2dController();

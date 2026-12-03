@@ -11,6 +11,7 @@ import {
   createISTDate,
   dateFormatter,
   formatWorkingDelay,
+  formatToIST,
   getISTComponents,
   getPlannedDeliveryAndWeightDate,
   getPlannedDeliveryTargetDate,
@@ -8378,6 +8379,365 @@ class O2dService {
       }
     } catch (error) {
       console.error("CRON Error during generating pending end of day work report:", error.message);
+    }
+  }
+
+  async getCrmPendingDispatchData() {
+    try {
+      const query = `
+      SELECT
+        *
+      FROM sales_orders
+      WHERE dispatch_info->>'dispatch_status' IS DISTINCT FROM 'true'
+        AND dispatch_info->>'partial_dispatch' IS DISTINCT FROM 'true'
+        AND vehicle_arrangement IS NULL;
+    `;
+      const result = await pool.query(query);
+      return result.rows.map((row) => {
+        const dispatchPlannedDate = getPlannedDeliveryTargetDate(row.delivery_date, WORK_CONFIG);
+
+        return {
+          ...row,
+          dispatch_planned_date: dispatchPlannedDate ? formatToIST(dispatchPlannedDate) : null,
+        };
+      });
+    } catch (error) {
+      throw error;
+    }
+  }
+
+  async getCrmDelayDispatchDataThisWeek(startDate = null, endDate = null) {
+    try {
+      //   const query = `
+      //   SELECT
+      //     *,
+      //     ((delivery_date::timestamp + INTERVAL '18 hours')
+      //       AT TIME ZONE 'Asia/Kolkata') AS planned_date,
+
+      //     (vehicle_arrangement->>'actual_deliver_date')::timestamptz
+      //       AT TIME ZONE 'Asia/Kolkata' AS actual_delivery_date,
+
+      //     (invoice_and_dispatch->>'actual_dispatch_date')::timestamptz
+      //       AT TIME ZONE 'Asia/Kolkata' AS invoice_completed_date
+
+      //   FROM sales_orders
+      //   WHERE delivery_date IS NOT NULL
+      //     AND order_status = 'Order Completed'
+
+      //     AND (vehicle_arrangement->>'actual_deliver_date')::timestamptz
+      //         BETWEEN COALESCE(
+      //           $1::date::timestamp AT TIME ZONE 'Asia/Kolkata',
+      //           '-infinity'::timestamptz
+      //         )
+      //         AND COALESCE(
+      //           ($2::date + 1)::timestamp AT TIME ZONE 'Asia/Kolkata',
+      //           'infinity'::timestamptz
+      //         )
+
+      //     AND (invoice_and_dispatch->>'actual_dispatch_date')::timestamptz
+      //         BETWEEN COALESCE(
+      //           $1::date::timestamp AT TIME ZONE 'Asia/Kolkata',
+      //           '-infinity'::timestamptz
+      //         )
+      //         AND COALESCE(
+      //           ($2::date + 1)::timestamp AT TIME ZONE 'Asia/Kolkata',
+      //           'infinity'::timestamptz
+      //         )
+
+      //     AND (delivery_date::timestamp + INTERVAL '18 hours')
+      //         AT TIME ZONE 'Asia/Kolkata'
+      //         <
+      //         (vehicle_arrangement->>'actual_deliver_date')::timestamptz;
+      // `;
+
+      const query = `
+  SELECT
+    *,
+    (delivery_date::timestamp + INTERVAL '18 hours')
+      AS planned_date,
+
+    (vehicle_arrangement->>'actual_deliver_date')::timestamptz
+      AS actual_delivery_date,
+
+    (invoice_and_dispatch->>'actual_dispatch_date')::timestamptz
+      AS invoice_completed_date
+
+  FROM sales_orders
+  WHERE delivery_date IS NOT NULL
+    AND order_status = 'Order Completed'
+
+    -- Planned date range
+    AND (delivery_date::timestamp + INTERVAL '18 hours')
+      >= COALESCE($1::date, '-infinity'::date)
+
+    AND (delivery_date::timestamp + INTERVAL '18 hours')
+      < COALESCE($2::date + 1, 'infinity'::date)
+
+    -- Actual delivery date range
+    AND (vehicle_arrangement->>'actual_deliver_date')::timestamptz
+      >= COALESCE($1::date, '-infinity'::date)
+
+    AND (vehicle_arrangement->>'actual_deliver_date')::timestamptz
+      < COALESCE($2::date + 1, 'infinity'::date)
+
+    -- Actual delivery must be after planned date
+    AND (delivery_date::timestamp + INTERVAL '18 hours')
+      < (vehicle_arrangement->>'actual_deliver_date')::timestamptz;
+`;
+
+      const result = await pool.query(query, [startDate || null, endDate || null]);
+
+      return result.rows;
+    } catch (error) {
+      throw error;
+    }
+  }
+
+  async getCrmDelayDispatchBacklogDataThisWeek(startDate = null, endDate = null) {
+    try {
+      const query = `
+      SELECT
+        *,
+        ((delivery_date::timestamp + INTERVAL '18 hours')
+          AT TIME ZONE 'Asia/Kolkata') AS planned_date,
+
+        (vehicle_arrangement->>'actual_deliver_date')::timestamptz
+          AT TIME ZONE 'Asia/Kolkata' AS actual_delivery_date,
+
+        (invoice_and_dispatch->>'actual_dispatch_date')::timestamptz
+          AT TIME ZONE 'Asia/Kolkata' AS invoice_completed_date
+
+      FROM sales_orders
+      WHERE delivery_date IS NOT NULL
+        AND order_status = 'Order Completed'
+
+        -- Actual delivery date within selected date range
+        AND (vehicle_arrangement->>'actual_deliver_date')::timestamptz
+            >= COALESCE(
+              $1::date::timestamp AT TIME ZONE 'Asia/Kolkata',
+              '-infinity'::timestamptz
+            )
+        AND (vehicle_arrangement->>'actual_deliver_date')::timestamptz
+            < COALESCE(
+              ($2::date + 1)::timestamp AT TIME ZONE 'Asia/Kolkata',
+              'infinity'::timestamptz
+            )
+
+        -- Actual dispatch date within selected date range
+        AND (invoice_and_dispatch->>'actual_dispatch_date')::timestamptz
+            >= COALESCE(
+              $1::date::timestamp AT TIME ZONE 'Asia/Kolkata',
+              '-infinity'::timestamptz
+            )
+        AND (invoice_and_dispatch->>'actual_dispatch_date')::timestamptz
+            < COALESCE(
+              ($2::date + 1)::timestamp AT TIME ZONE 'Asia/Kolkata',
+              'infinity'::timestamptz
+            )
+
+        -- Planned date must be before start date
+        AND ((delivery_date::timestamp + INTERVAL '18 hours')
+            AT TIME ZONE 'Asia/Kolkata')
+            < ($1::date::timestamp AT TIME ZONE 'Asia/Kolkata');
+    `;
+
+      const result = await pool.query(query, [startDate || null, endDate || null]);
+
+      return result.rows.map((row) => ({
+        ...row,
+        planned_date: row.planned_date ? formatToIST(row.planned_date) : null,
+        actual_delivery_date: row.actual_delivery_date
+          ? formatToIST(row.actual_delivery_date)
+          : null,
+        invoice_completed_date: row.invoice_completed_date
+          ? formatToIST(row.invoice_completed_date)
+          : null,
+      }));
+    } catch (error) {
+      throw error;
+    }
+  }
+
+  async getCrmPendingPaymentsData() {
+    try {
+      const query = `
+        SELECT
+          *,
+          (vehicle_arrangement->>'actual_deliver_date')::timestamptz
+            + INTERVAL '10 days' AS planned_payment_date
+        FROM sales_orders
+        WHERE vehicle_arrangement->>'actual_deliver_date' IS NOT NULL
+          AND payment_status->>'payment_done_at' IS NULL
+          AND (
+            payment_status IS NULL
+            OR payment_status->>'payment_status' IS DISTINCT FROM 'true'
+          );
+      `;
+      const result = await pool.query(query);
+      return result.rows.map((row) => ({
+        ...row,
+        planned_payment_date: row.planned_payment_date
+          ? formatToIST(row.planned_payment_date)
+          : null,
+      }));
+    } catch (error) {
+      throw error;
+    }
+  }
+
+  async getCrmPaymentsDelayDataThisWeek(startDate, endDate) {
+    try {
+      // const query = `
+      //   SELECT
+      //     *,
+      //     (vehicle_arrangement->>'actual_deliver_date')::timestamptz
+      //       + INTERVAL '10 days' AS planned_payment_date,
+
+      //     (payment_status->>'payment_done_at')::timestamptz
+      //       AS actual_payment_date
+
+      //   FROM sales_orders
+      //   WHERE vehicle_arrangement->>'actual_deliver_date' IS NOT NULL
+      //     AND payment_status->>'payment_status' = 'true'
+
+      //     AND (
+      //       (vehicle_arrangement->>'actual_deliver_date')::timestamptz
+      //         + INTERVAL '10 days'
+      //     ) >= COALESCE(
+      //       $1::date::timestamp AT TIME ZONE 'Asia/Kolkata',
+      //       '-infinity'::timestamptz
+      //     )
+
+      //     AND (
+      //       (vehicle_arrangement->>'actual_deliver_date')::timestamptz
+      //         + INTERVAL '10 days'
+      //     ) < COALESCE(
+      //       ($2::date + 1)::timestamp AT TIME ZONE 'Asia/Kolkata',
+      //       'infinity'::timestamptz
+      //     )
+
+      //     AND (payment_status->>'payment_done_at')::timestamptz
+      //       >= COALESCE(
+      //         $1::date::timestamp AT TIME ZONE 'Asia/Kolkata',
+      //         '-infinity'::timestamptz
+      //       )
+
+      //     AND (payment_status->>'payment_done_at')::timestamptz
+      //       < COALESCE(
+      //         ($2::date + 1)::timestamp AT TIME ZONE 'Asia/Kolkata',
+      //         'infinity'::timestamptz
+      //       );
+      // `;
+
+      const query = `
+  SELECT
+    *,
+    (vehicle_arrangement->>'actual_deliver_date')::timestamptz
+      AS actual_deliver_date,
+
+    (vehicle_arrangement->>'actual_deliver_date')::timestamptz
+      + INTERVAL '10 days' AS planned_payment_date,
+
+    (payment_status->>'payment_done_at')::timestamptz
+      AS actual_payment_date
+
+  FROM sales_orders
+  WHERE vehicle_arrangement->>'actual_deliver_date' IS NOT NULL
+    AND payment_status->>'payment_status' = 'true'
+
+    -- Actual delivery date range
+    AND (vehicle_arrangement->>'actual_deliver_date')::timestamptz
+      >= COALESCE($1::date, '-infinity'::date)
+
+    AND (vehicle_arrangement->>'actual_deliver_date')::timestamptz
+      < COALESCE($2::date + 1, 'infinity'::date)
+
+    -- Planned payment date range (delivery date + 10 days)
+    AND (
+      (vehicle_arrangement->>'actual_deliver_date')::timestamptz
+        + INTERVAL '10 days'
+    ) >= COALESCE($1::date, '-infinity'::date)
+
+    AND (
+      (vehicle_arrangement->>'actual_deliver_date')::timestamptz
+        + INTERVAL '10 days'
+    ) < COALESCE($2::date + 1, 'infinity'::date)
+
+    -- Actual payment date range
+    AND (payment_status->>'payment_done_at')::timestamptz
+      >= COALESCE($1::date, '-infinity'::date)
+
+    AND (payment_status->>'payment_done_at')::timestamptz
+      < COALESCE($2::date + 1, 'infinity'::date);
+`;
+      const result = await pool.query(query, [startDate || null, endDate || null]);
+      return result.rows;
+    } catch (error) {
+      throw error;
+    }
+  }
+
+  async getCrmComplaintsDataThisWeek(startDate, endDate) {
+    try {
+      const query = `
+  SELECT
+    ci.sale_order_id::int AS order_id,
+    so.client_name AS vendor_name,
+    so.quantity_mt AS quantity,
+    so.invoice_and_dispatch->'invoices'->>'invoice' AS invoice,
+
+    ci.created_at AS received_date,
+    ci.description AS issue_details,
+    ci.complaint_status AS status,
+    ci.documents AS docs,
+	ci.is_within_tat AS tat_status,
+	ci.replacement_info AS replacement_info
+
+  FROM complaint_info ci
+  LEFT JOIN sales_orders so
+    ON so.id = ci.sale_order_id
+
+
+      WHERE ci.created_at >= COALESCE($1::date, '-infinity'::date)
+        AND ci.created_at < COALESCE($2::date + 1, 'infinity'::date)
+        AND ci.replacement_info IS NULL;
+    `;
+      const result = await pool.query(query, [startDate || null, endDate || null]);
+      return result.rows;
+    } catch (error) {
+      throw error;
+    }
+  }
+
+  async getCrmReplacementsDataThisWeek(startDate, endDate) {
+    try {
+      const query = `
+  SELECT
+    ci.sale_order_id::int AS order_id,
+    so.client_name AS vendor_name,
+    so.quantity_mt AS quantity,
+    so.invoice_and_dispatch->'invoices'->>'invoice' AS invoice,
+
+    ci.created_at AS received_date,
+    ci.description AS issue_details,
+    ci.complaint_status AS status,
+    ci.documents AS docs,
+    ci.is_within_tat AS tat_status,
+    ci.replacement_info AS replacement_info
+
+  FROM complaint_info ci
+  LEFT JOIN sales_orders so
+    ON so.id = ci.sale_order_id
+
+  WHERE ci.created_at >= COALESCE($1::date, '-infinity'::date)
+    AND ci.created_at < COALESCE($2::date + 1, 'infinity'::date)
+    AND ci.visit_action_related ? 'quantity_replaced'
+    AND ci.replacement_info IS NOT NULL;
+`;
+      const result = await pool.query(query, [startDate || null, endDate || null]);
+      return result.rows;
+    } catch (error) {
+      throw error;
     }
   }
 }

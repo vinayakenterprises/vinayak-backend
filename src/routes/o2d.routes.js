@@ -360,6 +360,7 @@ router.post(
 
 router.get("/get-quality-unchecked-data", authMiddleware, o2dController.getQualityUncheckedData);
 
+// CRM KPI related APIs
 router.get(
   "/get-crm-kpi-total-dispatch-plan-by-date",
   authMiddleware,
@@ -399,5 +400,55 @@ router.get("/get-crm-kpi-week-freezes", authMiddleware, o2dController.getCrmKpiW
 router.post("/freeze-crm-kpi-weeks", authMiddleware, o2dController.freezeCrmKpiWeeks);
 
 router.post("/defreeze-crm-kpi-weeks", authMiddleware, o2dController.defreezeCrmKpiWeeks);
+
+// CRM Weekly Report related APIs
+
+router.get(
+  "/get-crm-pending-dispatch-data",
+  authMiddleware,
+  o2dController.getCrmPendingDispatchData
+);
+
+router.get(
+  "/get-crm-delay-dispatch-data-this-week",
+  authMiddleware,
+  o2dController.getCrmDelayDispatchDataThisWeek
+);
+
+router.get(
+  "/get-crm-delay-dispatch-backlog-data-this-week",
+  authMiddleware,
+  o2dController.getCrmDelayDispatchBacklogDataThisWeek
+);
+
+router.get(
+  "/get-crm-pending-payments-data",
+  authMiddleware,
+  o2dController.getCrmPendingPaymentsData
+);
+
+router.get(
+  "/get-crm-payments-delay-data-this-week",
+  authMiddleware,
+  o2dController.getCrmPaymentsDelayDataThisWeek
+);
+
+// router.get(
+//   "/get-crm-payments-backlog-data-this-week",
+//   authMiddleware,
+//   o2dController.getCrmPaymentsBacklogDataThisWeek
+// );
+
+router.get(
+  "/get-crm-complaints-data-this-week",
+  authMiddleware,
+  o2dController.getCrmComplaintsDataThisWeek
+);
+
+router.get(
+  "/get-crm-replacements-data-this-week",
+  authMiddleware,
+  o2dController.getCrmReplacementsDataThisWeek
+);
 
 export default router;
