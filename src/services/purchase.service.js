@@ -474,7 +474,7 @@ class PurchaseService {
       WHERE
         p.accounts_info->>'sent_for_po_at' IS NOT NULL
         AND p.accounts_info->>'sent_for_po_at' <> ''
-        AND p.accounts_info->>'po_completed_at' IS NULL
+        AND p.accounts_info->>'po_completed_at' IS not NULL
         and (
           p.order_status IS NULL
           OR p.order_status != 'Order Complete'
@@ -527,7 +527,10 @@ class PurchaseService {
                 'driver_photo_url', m.geo_tagged_images->>'driver_photo_url',
                 'geo_tagged_images', m.geo_tagged_images,
                 'quality_information', m.quality_information,
-                'created_at', m.created_at
+                'created_at', m.created_at,
+                'dispatched_quantity', m.dispatched_quantity,
+                'invoice_no', m.invoice_no,
+                'documents', m.documents
               ) ORDER BY m.created_at ASC
             )
             FROM public.material_received_information m
@@ -1177,172 +1180,6 @@ class PurchaseService {
     }
   };
 
-  addMaterialReceiveEntry = async ({
-    purchaseId,
-    kanta_parchi_url,
-    loaded_vehicle_image_url,
-    driver_photo_url,
-    material_receive_date_planned,
-    material_receive_date_actual,
-    material_received_qty,
-    rate,
-    balance,
-    status,
-    documents,
-    user,
-    invoice_number,
-  }) => {
-    const client = await pool.connect();
-    try {
-      await client.query("BEGIN");
-
-      // 1. Fetch current purchase record
-      const getQuery = `
-        SELECT id, order_status
-        FROM public.purchases
-        WHERE id = $1
-      `;
-      const getRes = await client.query(getQuery, [purchaseId]);
-      if (getRes.rows.length === 0) {
-        throw new Error(`Purchase order #${purchaseId} not found`);
-      }
-
-      // 2. Prepare payload for material_received_information
-      const geo_tagged_images = {
-        kanta_parchi_url: kanta_parchi_url || null,
-        loaded_vehicle_image_url: loaded_vehicle_image_url || null,
-        driver_photo_url: driver_photo_url || null,
-      };
-
-      const parsedQty = parseFloat(material_received_qty) || 0;
-      const parsedRate = parseFloat(rate) || 0;
-      const parsedBalance = parseFloat(balance) || 0;
-      const finalStatus = status || "Complete";
-
-      // 3. Insert into public.material_received_information
-      // const insertQuery = `
-      //   INSERT INTO public.material_received_information (
-      //     purchase_id,
-      //     rate,
-      //     status,
-      //     geo_tagged_images,
-      //     material_received_qty_mt,
-      //     balance,
-      //     material_received_planned_date,
-      //     material_received_actual_date,
-      //     created_at
-      //   ) VALUES (
-      //     $1, $2, $3, $4, $5, $6,
-      //     COALESCE($7::timestamptz, CURRENT_TIMESTAMP),
-      //     COALESCE($8::timestamptz, CURRENT_TIMESTAMP),
-      //     CURRENT_TIMESTAMP
-      //   )
-      //   RETURNING *
-      // `;
-      // const insertValues = [
-      //   purchaseId,
-      //   parsedRate,
-      //   finalStatus,
-      //   JSON.stringify(geo_tagged_images),
-      //   parsedQty,
-      //   parsedBalance,
-      //   material_receive_date_planned || null,
-      //   material_receive_date_actual || null,
-      // ];
-      // await client.query(insertQuery, insertValues);
-
-      const insertQuery = `
-        INSERT INTO public.material_received_information (
-          purchase_id,
-          rate,
-          status,
-          geo_tagged_images,
-          documents,
-          material_received_qty_mt,
-          balance,
-          material_received_planned_date,
-          material_received_actual_date,
-          created_at,
-          invoice_no
-        ) VALUES (
-          $1, $2, $3, $4, $5, $6, $7,
-          COALESCE($8::timestamptz, CURRENT_TIMESTAMP),
-          COALESCE($9::timestamptz, CURRENT_TIMESTAMP),
-          CURRENT_TIMESTAMP,
-          $10
-        )
-        RETURNING *
-      `;
-
-      const insertValues = [
-        purchaseId,
-        parsedRate,
-        finalStatus,
-        JSON.stringify(geo_tagged_images),
-        JSON.stringify(documents || {}),
-        parsedQty,
-        parsedBalance,
-        material_receive_date_planned || null,
-        material_receive_date_actual || null,
-        invoice_number || null,
-      ];
-
-      await client.query(insertQuery, insertValues);
-
-      // 4. Update order status in public.purchases
-      let orderStatus = PURCHASE_ORDER_STAGES.partial_order_receive_stage;
-      if (finalStatus === "Complete") {
-        orderStatus = PURCHASE_ORDER_STAGES.complete_order_receive_stage;
-      }
-
-      const updateQuery = `
-        UPDATE public.purchases
-        SET order_status = $1, updated_at = CURRENT_TIMESTAMP
-        WHERE id = $2
-        RETURNING *
-      `;
-      const updateRes = await client.query(updateQuery, [orderStatus, purchaseId]);
-      const updatedPurchase = updateRes.rows[0];
-
-      // 5. Fetch all material received entries for this purchase order
-      const entriesQuery = `
-        SELECT
-          m.id,
-          m.purchase_id,
-          m.rate,
-          m.status,
-          m.material_received_qty_mt,
-          m.material_received_qty_mt AS material_recieved_qty,
-          m.balance,
-          m.material_received_planned_date,
-          m.material_received_planned_date AS material_receive_date_planned,
-          m.material_received_actual_date,
-          m.material_received_actual_date AS material_receive_date_actual,
-          m.geo_tagged_images->>'kanta_parchi_url' AS kanta_parchi_url,
-          m.geo_tagged_images->>'loaded_vehicle_image_url' AS loaded_vehicle_image_url,
-          m.geo_tagged_images->>'driver_photo_url' AS driver_photo_url,
-          m.geo_tagged_images,
-          m.documents,
-          m.quality_information,
-          m.created_at
-        FROM public.material_received_information m
-        WHERE m.purchase_id = $1
-        ORDER BY m.created_at ASC
-      `;
-      const entriesRes = await client.query(entriesQuery, [purchaseId]);
-      updatedPurchase.material_received_entries = entriesRes.rows;
-
-      await client.query("COMMIT");
-      return updatedPurchase;
-    } catch (err) {
-      await client.query("ROLLBACK");
-      console.error("Error in addMaterialReceiveEntry service:", err.message);
-      throw err;
-    } finally {
-      client.release();
-    }
-  };
-
   getQualityOkayMaterialReceipts = async ({ page = 1, pageSize = 10, search = "" }) => {
     try {
       const offset = (page - 1) * pageSize;
@@ -1457,6 +1294,372 @@ class PurchaseService {
     } catch (err) {
       console.error("Error updating material receipt remarks:", err.message);
       throw err;
+    }
+  };
+
+  // 1. NEW: Step 1 - Insert Dispatched row (material_received_qty_mt and balance stay NULL)
+  addVehicleDispatchEntry = async ({
+    purchaseId,
+    kanta_parchi_url,
+    loaded_vehicle_image_url,
+    driver_photo_url,
+    documents,
+    material_receive_date_planned,
+    dispatched_quantity,
+    rate,
+    invoice_number,
+  }) => {
+    const client = await pool.connect();
+    try {
+      await client.query("BEGIN");
+
+      const getQuery = `
+      SELECT id, rate, material_receive_date, order_status
+      FROM public.purchases
+      WHERE id = $1
+    `;
+      const getRes = await client.query(getQuery, [purchaseId]);
+      if (getRes.rows.length === 0) {
+        throw new Error(`Purchase order #${purchaseId} not found`);
+      }
+      const purchase = getRes.rows[0];
+
+      const geo_tagged_images = {
+        kanta_parchi_url: kanta_parchi_url || null,
+        loaded_vehicle_image_url: loaded_vehicle_image_url || null,
+        driver_photo_url: driver_photo_url || null,
+      };
+
+      const insertQuery = `
+      INSERT INTO public.material_received_information (
+        purchase_id,
+        rate,
+        status,
+        geo_tagged_images,
+        documents,
+        dispatched_quantity,
+        material_received_qty_mt,
+        balance,
+        material_received_planned_date,
+        material_received_actual_date,
+        invoice_no,
+        created_at
+      ) VALUES (
+        $1,
+        $2,
+        'Dispatched',
+        $3,
+        $4,
+        $5,
+        NULL,
+        NULL,
+        COALESCE($6::timestamptz, $7::timestamptz, CURRENT_TIMESTAMP),
+        NULL,
+        $8,
+        CURRENT_TIMESTAMP
+      )
+      RETURNING *
+    `;
+
+      const insertValues = [
+        purchaseId,
+        parseFloat(rate) ?? parseFloat(purchase.rate) ?? 0,
+        JSON.stringify(geo_tagged_images),
+        JSON.stringify(documents || {}),
+        parseFloat(dispatched_quantity),
+        material_receive_date_planned || null,
+        purchase.material_receive_date || null,
+        invoice_number || null,
+      ];
+
+      await client.query(insertQuery, insertValues);
+
+      const poRes = await client.query(`SELECT * FROM public.purchases WHERE id = $1`, [
+        purchaseId,
+      ]);
+      const updatedPurchase = poRes.rows[0];
+
+      const entriesQuery = `
+      SELECT
+        m.id,
+        m.purchase_id,
+        m.rate,
+        m.status,
+        m.dispatched_quantity,
+        m.material_received_qty_mt,
+        m.material_received_qty_mt AS material_recieved_qty,
+        m.balance,
+        m.material_received_planned_date,
+        m.material_received_planned_date AS material_receive_date_planned,
+        m.material_received_actual_date,
+        m.material_received_actual_date AS material_receive_date_actual,
+        m.geo_tagged_images->>'kanta_parchi_url' AS kanta_parchi_url,
+        m.geo_tagged_images->>'loaded_vehicle_image_url' AS loaded_vehicle_image_url,
+        m.geo_tagged_images->>'driver_photo_url' AS driver_photo_url,
+        m.geo_tagged_images,
+        m.documents,
+        m.invoice_no,
+        m.quality_information,
+        m.created_at
+      FROM public.material_received_information m
+      WHERE m.purchase_id = $1
+      ORDER BY m.created_at ASC
+    `;
+      const entriesRes = await client.query(entriesQuery, [purchaseId]);
+      updatedPurchase.material_received_entries = entriesRes.rows;
+
+      await client.query("COMMIT");
+      return updatedPurchase;
+    } catch (err) {
+      await client.query("ROLLBACK");
+      console.error("Error in addVehicleDispatchEntry service:", err.message);
+      throw err;
+    } finally {
+      client.release();
+    }
+  };
+
+  // 2. NEW: Fetch Dispatched entries waiting for Material Receiving
+  getPendingReceivingData = async ({ page = 1, pageSize = 10, search = "" }) => {
+    try {
+      const offset = (page - 1) * pageSize;
+      const values = [];
+      let searchCondition = "";
+
+      if (search && search.trim() !== "") {
+        values.push(`%${search.trim()}%`);
+        searchCondition = `
+        AND (
+          m.id::TEXT ILIKE $1
+          OR p.id::TEXT ILIKE $1
+          OR m.invoice_no ILIKE $1
+          OR p.material ILIKE $1
+          OR p.purity ILIKE $1
+          OR p.purchase_type ILIKE $1
+          OR p.purchased_by ILIKE $1
+          OR p.remarks ILIKE $1
+          OR vd.vendor_name ILIKE $1
+        )
+      `;
+      }
+
+      const baseCondition = `
+      WHERE m.status = 'Dispatched'
+        AND m.material_received_qty_mt IS NULL
+    `;
+
+      const countQuery = `
+      SELECT COUNT(*)::INTEGER AS total_items
+      FROM public.material_received_information m
+      JOIN public.purchases p ON m.purchase_id = p.id
+      LEFT JOIN public.vendors_data vd ON p.vendor_id = vd.id
+      ${baseCondition}
+      ${searchCondition}
+    `;
+      const countResult = await pool.query(countQuery, values);
+      const totalItems = countResult.rows[0].total_items;
+
+      const dataValues = [...values];
+      dataValues.push(pageSize);
+      const limitParam = dataValues.length;
+      dataValues.push(offset);
+      const offsetParam = dataValues.length;
+
+      const dataQuery = `
+      SELECT
+        m.id,
+        m.id AS receiving_id,
+        m.purchase_id,
+        m.rate,
+        m.status,
+        m.dispatched_quantity,
+        m.material_received_qty_mt,
+        m.balance,
+        m.material_received_planned_date,
+        m.material_received_actual_date,
+        m.geo_tagged_images,
+        m.geo_tagged_images->>'kanta_parchi_url' AS kanta_parchi_url,
+        m.geo_tagged_images->>'loaded_vehicle_image_url' AS loaded_vehicle_image_url,
+        m.geo_tagged_images->>'driver_photo_url' AS driver_photo_url,
+        m.documents,
+        m.invoice_no,
+        m.created_at,
+        -- Purchase Order Information
+        p.id AS po_id,
+        p.purchase_type,
+        p.material,
+        p.purity,
+        p.quantity AS po_quantity,
+        p.rate AS po_rate,
+        p.purchased_by,
+        p.remarks,
+        p.order_status,
+        p.material_receive_date,
+        p.payment_terms,
+        p.accounts_info,
+        -- Vendor Information
+        COALESCE(vd.vendor_name, 'N/A') AS vendor_name,
+        vd.id AS vendor_id,
+        -- Existing entries on this PO (for balance auto-calculation & history display)
+        COALESCE(
+          (
+            SELECT json_agg(
+              json_build_object(
+                'id', m2.id,
+                'purchase_id', m2.purchase_id,
+                'rate', m2.rate,
+                'status', m2.status,
+                'dispatched_quantity', m2.dispatched_quantity,
+                'material_received_qty_mt', m2.material_received_qty_mt,
+                'material_recieved_qty', m2.material_received_qty_mt,
+                'balance', m2.balance,
+                'material_received_planned_date', m2.material_received_planned_date,
+                'material_received_actual_date', m2.material_received_actual_date,
+                'geo_tagged_images', m2.geo_tagged_images,
+                'documents', m2.documents,
+                'invoice_no', m2.invoice_no,
+                'created_at', m2.created_at
+              ) ORDER BY m2.created_at ASC
+            )
+            FROM public.material_received_information m2
+            WHERE m2.purchase_id = p.id
+          ),
+          '[]'::json
+        ) AS material_received_entries
+      FROM public.material_received_information m
+      JOIN public.purchases p ON m.purchase_id = p.id
+      LEFT JOIN public.vendors_data vd ON p.vendor_id = vd.id
+      ${baseCondition}
+      ${searchCondition}
+      ORDER BY m.created_at DESC, m.id DESC
+      LIMIT $${limitParam}
+      OFFSET $${offsetParam}
+    `;
+
+      const dataResult = await pool.query(dataQuery, dataValues);
+      return {
+        rows: dataResult.rows,
+        totalItems,
+      };
+    } catch (err) {
+      console.error("Error in getPendingReceivingData service:", err.message);
+      throw err;
+    }
+  };
+
+  // 3. UPDATED: Step 2 - Update existing Dispatched row with Received Qty, Balance, Actual Date & Status
+  addMaterialReceiveEntry = async ({
+    receivingId,
+    purchaseId,
+    material_receive_date_planned,
+    material_receive_date_actual,
+    material_received_qty,
+    rate,
+    balance,
+    status,
+  }) => {
+    const client = await pool.connect();
+    try {
+      await client.query("BEGIN");
+
+      const existingRes = await client.query(
+        `SELECT id, purchase_id, status FROM public.material_received_information WHERE id = $1 FOR UPDATE`,
+        [receivingId]
+      );
+      if (existingRes.rows.length === 0) {
+        throw new Error(`Dispatch/Receiving entry #${receivingId} not found`);
+      }
+
+      const existingRow = existingRes.rows[0];
+      if (existingRow.status !== "Dispatched") {
+        throw new Error(`Entry #${receivingId} is already processed (${existingRow.status})`);
+      }
+
+      const existingPurchaseId = Number(existingRow.purchase_id);
+      const resolvedPurchaseId = purchaseId ? Number(purchaseId) : existingPurchaseId;
+      if (existingPurchaseId !== resolvedPurchaseId) {
+        throw new Error(`Entry #${receivingId} does not belong to PO #${resolvedPurchaseId}`);
+      }
+
+      const parsedQty = parseFloat(material_received_qty);
+      const parsedRate = parseFloat(rate);
+      const parsedBalance = parseFloat(balance) || 0;
+      const finalStatus = status || "Complete";
+
+      const updateEntryQuery = `
+      UPDATE public.material_received_information
+      SET
+        rate = $1,
+        status = $2,
+        material_received_qty_mt = $3,
+        balance = $4,
+        material_received_planned_date = COALESCE($5::timestamptz, material_received_planned_date),
+        material_received_actual_date = COALESCE($6::timestamptz, CURRENT_TIMESTAMP)
+      WHERE id = $7
+      RETURNING *
+    `;
+
+      await client.query(updateEntryQuery, [
+        parsedRate,
+        finalStatus,
+        parsedQty,
+        parsedBalance,
+        material_receive_date_planned || null,
+        material_receive_date_actual || null,
+        receivingId,
+      ]);
+
+      let orderStatus = PURCHASE_ORDER_STAGES.partial_order_receive_stage;
+      if (finalStatus === "Complete") {
+        orderStatus = PURCHASE_ORDER_STAGES.complete_order_receive_stage;
+      }
+
+      const updatePOQuery = `
+      UPDATE public.purchases
+      SET order_status = $1, updated_at = CURRENT_TIMESTAMP
+      WHERE id = $2
+      RETURNING *
+    `;
+      const updatePORes = await client.query(updatePOQuery, [orderStatus, resolvedPurchaseId]);
+      const updatedPurchase = updatePORes.rows[0];
+
+      const entriesQuery = `
+      SELECT
+        m.id,
+        m.purchase_id,
+        m.rate,
+        m.status,
+        m.dispatched_quantity,
+        m.material_received_qty_mt,
+        m.material_received_qty_mt AS material_recieved_qty,
+        m.balance,
+        m.material_received_planned_date,
+        m.material_received_planned_date AS material_receive_date_planned,
+        m.material_received_actual_date,
+        m.material_received_actual_date AS material_receive_date_actual,
+        m.geo_tagged_images->>'kanta_parchi_url' AS kanta_parchi_url,
+        m.geo_tagged_images->>'loaded_vehicle_image_url' AS loaded_vehicle_image_url,
+        m.geo_tagged_images->>'driver_photo_url' AS driver_photo_url,
+        m.geo_tagged_images,
+        m.documents,
+        m.invoice_no,
+        m.quality_information,
+        m.created_at
+      FROM public.material_received_information m
+      WHERE m.purchase_id = $1
+      ORDER BY m.created_at ASC
+    `;
+      const entriesRes = await client.query(entriesQuery, [resolvedPurchaseId]);
+      updatedPurchase.material_received_entries = entriesRes.rows;
+
+      await client.query("COMMIT");
+      return updatedPurchase;
+    } catch (err) {
+      await client.query("ROLLBACK");
+      console.error("Error in addMaterialReceiveEntry service:", err.message);
+      throw err;
+    } finally {
+      client.release();
     }
   };
 }
