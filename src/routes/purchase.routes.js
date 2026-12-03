@@ -50,18 +50,6 @@ router.post(
 );
 
 router.post(
-  "/add-material-receive-entry",
-  authMiddleware,
-  upload.fields([
-    { name: "kanta_parchi", maxCount: 1 },
-    { name: "loaded_vehicle_image", maxCount: 1 },
-    { name: "driver_photo", maxCount: 1 },
-    { name: "client_invoice", maxCount: 1 },
-  ]),
-  purchaseController.addMaterialReceiveEntry
-);
-
-router.post(
   "/submit-quality-inspection",
   authMiddleware,
   upload.single("quality_report_pdf"),
@@ -104,6 +92,33 @@ router.post(
   "/material-receipts/:id/remarks",
   authMiddleware,
   purchaseController.updateMaterialReceiptRemarks
+);
+
+// 1. NEW: Step 1 - Vehicle Dispatch from Vendor
+router.post(
+  "/add-vehicle-dispatch-entry",
+  authMiddleware,
+  upload.fields([
+    { name: "kanta_parchi", maxCount: 1 },
+    { name: "loaded_vehicle_image", maxCount: 1 },
+    { name: "driver_photo", maxCount: 1 },
+    { name: "client_invoice", maxCount: 1 },
+  ]),
+  purchaseController.addVehicleDispatchEntry
+);
+
+// 2. NEW: Step 2 list - Fetch Dispatched vehicles awaiting Material Receiving
+router.post(
+  "/ppc-pending-receiving-data",
+  authMiddleware,
+  purchaseController.getPendingReceivingData
+);
+
+// 3. UPDATED: Step 2 submit - Complete Material Receiving on an existing Dispatched row
+router.post(
+  "/add-material-receive-entry",
+  authMiddleware,
+  purchaseController.addMaterialReceiveEntry
 );
 
 export default router;
