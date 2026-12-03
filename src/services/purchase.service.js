@@ -3,6 +3,7 @@ import { HTTP_STATUS, PURCHASE_ORDER_STAGES } from "../utils/constants.js";
 import {
   addWorkingHours,
   sendNotificationToAccountsTeam,
+  sendNotificationToPurchaseExecutive,
 } from "../utils/helpers/helper-functions.js";
 import uploadFileToS3 from "../utils/helpers/uploadSOToS3.js";
 
@@ -307,6 +308,21 @@ class PurchaseService {
         const result = await client.query(query, [crn, JSON.stringify(finalPoData)]);
 
         await client.query("COMMIT");
+
+        const vendorResult = await client.query(
+          `SELECT vendor_name
+            FROM public.vendors_data
+            WHERE id = $1`,
+          [result.rows[0].vendor_id]
+        );
+
+        const vendorName = vendorResult.rows[0]?.vendor_name || "Unknown Vendor";
+
+        await sendNotificationToPurchaseExecutive(
+          crn,
+          `PO Completed | #${crn} | ${vendorName}`,
+          "po_generation_completed"
+        );
 
         return {
           statusCode: HTTP_STATUS.CREATED,
