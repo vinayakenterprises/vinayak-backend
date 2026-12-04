@@ -658,7 +658,7 @@ class O2dController {
       const role = req.user?.role?.toLowerCase();
       const department = req.user?.department?.toLowerCase();
 
-      if (role !== "admin" || department !== "admin") {
+      if (department !== "admin" || !["admin", "executive assistant"].includes(role)) {
         return res.status(403).json({
           status: "fail",
           message: "Admin access required",
@@ -682,7 +682,7 @@ class O2dController {
       const role = req.user?.role?.toLowerCase();
       const department = req.user?.department?.toLowerCase();
 
-      if (role !== "admin" || department !== "admin") {
+      if (department !== "admin" || !["admin", "executive assistant"].includes(role)) {
         return res.status(403).json({
           status: "fail",
           message: "Admin access required",
@@ -706,7 +706,7 @@ class O2dController {
       const role = req.user?.role?.toLowerCase();
       const department = req.user?.department?.toLowerCase();
 
-      if (role !== "admin" || department !== "admin") {
+      if (department !== "admin" || !["admin", "executive assistant"].includes(role)) {
         return res.status(403).json({
           status: "fail",
           message: "Admin access required",
@@ -730,7 +730,7 @@ class O2dController {
       const role = req.user?.role?.toLowerCase();
       const department = req.user?.department?.toLowerCase();
 
-      if (role !== "admin" || department !== "admin") {
+      if (department !== "admin" || !["admin", "executive assistant"].includes(role)) {
         return res.status(403).json({
           status: "fail",
           message: "Admin access required",
@@ -754,7 +754,7 @@ class O2dController {
       const role = req.user?.role?.toLowerCase();
       const department = req.user?.department?.toLowerCase();
 
-      if (role !== "admin" || department !== "admin") {
+      if (department !== "admin" || !["admin", "executive assistant"].includes(role)) {
         return res.status(403).json({
           status: "fail",
           message: "Admin access required",
@@ -778,7 +778,7 @@ class O2dController {
       const role = req.user?.role?.toLowerCase();
       const department = req.user?.department?.toLowerCase();
 
-      if (role !== "admin" || department !== "admin") {
+      if (department !== "admin" || !["admin", "executive assistant"].includes(role)) {
         return res.status(403).json({
           status: "fail",
           message: "Admin access required",
@@ -802,7 +802,7 @@ class O2dController {
       const role = req.user?.role?.toLowerCase();
       const department = req.user?.department?.toLowerCase();
 
-      if (role !== "admin" || department !== "admin") {
+      if (department !== "admin" || !["admin", "executive assistant"].includes(role)) {
         return res.status(403).json({
           status: "fail",
           message: "Admin access required",
@@ -826,7 +826,7 @@ class O2dController {
       const role = req.user?.role?.toLowerCase();
       const department = req.user?.department?.toLowerCase();
 
-      if (role !== "admin" || department !== "admin") {
+      if (department !== "admin" || !["admin", "executive assistant"].includes(role)) {
         return res.status(403).json({
           status: "fail",
           message: "Admin access required",
@@ -926,7 +926,7 @@ class O2dController {
       const role = req.user?.role?.toLowerCase();
       const department = req.user?.department?.toLowerCase();
 
-      if (role !== "admin" || department !== "admin") {
+      if (department !== "admin" || !["admin", "executive assistant"].includes(role)) {
         return res.status(403).json({
           status: "fail",
           message: "Admin access required",
@@ -946,7 +946,7 @@ class O2dController {
       const role = req.user?.role?.toLowerCase();
       const department = req.user?.department?.toLowerCase();
 
-      if (role !== "admin" || department !== "admin") {
+      if (department !== "admin" || !["admin", "executive assistant"].includes(role)) {
         return res.status(403).json({
           status: "fail",
           message: "Admin access required",
@@ -966,7 +966,7 @@ class O2dController {
       const role = req.user?.role?.toLowerCase();
       const department = req.user?.department?.toLowerCase();
 
-      if (role !== "admin" || department !== "admin") {
+      if (department !== "admin" || !["admin", "executive assistant"].includes(role)) {
         return res.status(403).json({
           status: "fail",
           message: "Admin access required",
@@ -2532,7 +2532,7 @@ class O2dController {
       const role = req.user?.role?.toLowerCase();
       const department = req.user?.department?.toLowerCase();
 
-      if (role !== "admin" || department !== "admin") {
+      if (department !== "admin" || !["admin", "executive assistant"].includes(role)) {
         return res.status(403).json({
           status: "fail",
           message: "Admin access required",
@@ -2556,7 +2556,7 @@ class O2dController {
       const role = req.user?.role?.toLowerCase();
       const department = req.user?.department?.toLowerCase();
 
-      if (role !== "admin" || department !== "admin") {
+      if (department !== "admin" || !["admin", "executive assistant"].includes(role)) {
         return res.status(403).json({
           status: "fail",
           message: "Admin access required",
@@ -2582,7 +2582,7 @@ class O2dController {
       const role = req.user?.role?.toLowerCase();
       const department = req.user?.department?.toLowerCase();
 
-      if (role !== "admin" || department !== "admin") {
+      if (department !== "admin" || !["admin", "executive assistant"].includes(role)) {
         return res.status(403).json({
           status: "fail",
           message: "Admin access required",
@@ -2608,7 +2608,7 @@ class O2dController {
       const role = req.user?.role?.toLowerCase();
       const department = req.user?.department?.toLowerCase();
 
-      if (role !== "admin" || department !== "admin") {
+      if (department !== "admin" || !["admin", "executive assistant"].includes(role)) {
         return res.status(403).json({
           status: "fail",
           message: "Admin access required",
@@ -2632,7 +2632,7 @@ class O2dController {
       const role = req.user?.role?.toLowerCase();
       const department = req.user?.department?.toLowerCase();
 
-      if (role !== "admin" || department !== "admin") {
+      if (department !== "admin" || !["admin", "executive assistant"].includes(role)) {
         return res.status(403).json({
           status: "fail",
           message: "Admin access required",
@@ -2657,7 +2657,7 @@ class O2dController {
       const role = req.user?.role?.toLowerCase();
       const department = req.user?.department?.toLowerCase();
 
-      if (role !== "admin" || department !== "admin") {
+      if (department !== "admin" || !["admin", "executive assistant"].includes(role)) {
         return res.status(403).json({
           status: "fail",
           message: "Admin access required",
@@ -2682,7 +2682,7 @@ class O2dController {
       const role = req.user?.role?.toLowerCase();
       const department = req.user?.department?.toLowerCase();
 
-      if (role !== "admin" || department !== "admin") {
+      if (department !== "admin" || !["admin", "executive assistant"].includes(role)) {
         return res.status(403).json({
           status: "fail",
           message: "Admin access required",

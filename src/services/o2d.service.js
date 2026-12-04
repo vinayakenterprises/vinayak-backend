@@ -3365,11 +3365,10 @@ class O2dService {
       client_name,
       created_at,
       delivery_date::date::text AS delivery_date,
-      dispatch_info->>'dispatch_status' AS dispatch_status,
-      dispatch_info->>'partial_dispatch' AS partial_dispatch,
-      vehicle_arrangement IS NULL AS vehicle_unassigned
+      NULLIF(BTRIM(vehicle_arrangement->>'actual_deliver_date'), '') IS NULL AS is_pending
     FROM public.sales_orders
     WHERE delivery_date IS NOT NULL
+      AND delivery_date::date <= (NOW() AT TIME ZONE 'Asia/Kolkata')::date
       AND LOWER(BTRIM(COALESCE(rod_size, ''))) <> 'dross'
       AND dispatch_info->>'dispatch_type' IS DISTINCT FROM 'Order Cancel'
     ORDER BY delivery_date::date, id;
@@ -3420,27 +3419,22 @@ class O2dService {
 
         if (!plannedDate) continue;
 
-        // Count this order in its original planned week.
+        // Original planned date par har order count hoga
         addToGroup(plannedDate, row);
 
-        const isPending =
-          row.dispatch_status !== "true" &&
-          row.partial_dispatch !== "true" &&
-          row.vehicle_unassigned === true;
-
-        if (!isPending) continue;
+        // actual_deliver_date mil gayi to carry forward nahi hoga
+        if (!row.is_pending) continue;
 
         const originalWeekStart = getWeekStart(plannedDate);
         if (!originalWeekStart || originalWeekStart >= currentWeekStart) continue;
 
-        // Carry it into every later week through the current week.
+        // Current week tak har agle week mein carry forward
         for (
           let week = addDays(originalWeekStart, 7);
           week <= currentWeekStart;
           week = addDays(week, 7)
         ) {
-          const weekThursday = addDays(week, 3);
-          addToGroup(weekThursday, row, plannedDate);
+          addToGroup(addDays(week, 3), row, plannedDate);
         }
       }
 
@@ -3772,25 +3766,49 @@ class O2dService {
     try {
       const { weekStart: currentWeekStart } = getCurrentKpiWeekDates();
 
+      //   const query = `
+      //   SELECT
+      //     id AS order_id,
+      //     sale_order_generation->'sale_order_details'->>'orderno' AS order_no,
+      //     client_name,
+      //     created_at,
+      //     NULLIF(BTRIM(vehicle_arrangement->>'actual_deliver_date'), '')
+      //       AS actual_deliver_date,
+      //     (
+      //       (vehicle_arrangement->>'actual_deliver_date')::timestamptz
+      //       + INTERVAL '10 days'
+      //     ) AS planned_payment_date,
+      //     payment_status->>'payment_done_at' AS payment_done_at,
+      //     payment_status->>'payment_status' AS payment_status
+      //   FROM public.sales_orders
+      //   WHERE NULLIF(BTRIM(vehicle_arrangement->>'actual_deliver_date'), '') IS NOT NULL
+      //     AND LOWER(BTRIM(COALESCE(rod_size, ''))) <> 'dross'
+      //     AND dispatch_info->>'dispatch_type' IS DISTINCT FROM 'Order Cancel'
+      //   ORDER BY id;
+      // `;
+
       const query = `
       SELECT
         id AS order_id,
         sale_order_generation->'sale_order_details'->>'orderno' AS order_no,
         client_name,
         created_at,
-        NULLIF(BTRIM(vehicle_arrangement->>'actual_deliver_date'), '')
-          AS actual_deliver_date,
-        (
-          (vehicle_arrangement->>'actual_deliver_date')::timestamptz
-          + INTERVAL '10 days'
-        ) AS planned_payment_date,
+        NULLIF(BTRIM(vehicle_arrangement->>'actual_deliver_date'), '') AS actual_deliver_date,
+        NULLIF(BTRIM(vehicle_arrangement->>'actual_deliver_date'), '')::timestamptz
+          + INTERVAL '10 days' AS planned_payment_date,
         payment_status->>'payment_done_at' AS payment_done_at,
         payment_status->>'payment_status' AS payment_status
-      FROM public.sales_orders
+      FROM sales_orders
       WHERE NULLIF(BTRIM(vehicle_arrangement->>'actual_deliver_date'), '') IS NOT NULL
+        AND NULLIF(BTRIM(payment_status->>'payment_done_at'), '') IS NULL
+        AND payment_status->>'payment_status' IS DISTINCT FROM 'true'
+        AND (
+          (NULLIF(BTRIM(vehicle_arrangement->>'actual_deliver_date'), '')::timestamptz
+            + INTERVAL '10 days') AT TIME ZONE 'Asia/Kolkata'
+        )::date <= (NOW() AT TIME ZONE 'Asia/Kolkata')::date
         AND LOWER(BTRIM(COALESCE(rod_size, ''))) <> 'dross'
         AND dispatch_info->>'dispatch_type' IS DISTINCT FROM 'Order Cancel'
-      ORDER BY id;
+      ORDER BY planned_payment_date, id;
     `;
 
       const { rows } = await pool.query(query);
@@ -8678,17 +8696,19 @@ class O2dService {
       SELECT
         *
       FROM sales_orders
-      WHERE dispatch_info->>'dispatch_status' IS DISTINCT FROM 'true'
-        AND dispatch_info->>'partial_dispatch' IS DISTINCT FROM 'true'
-        AND NULLIF(BTRIM(vehicle_arrangement->>'actual_deliver_date'), '') IS NULL
+      WHERE NULLIF(BTRIM(vehicle_arrangement->>'actual_deliver_date'), '') IS NULL
+      AND delivery_date::date <= (NOW() AT TIME ZONE 'Asia/Kolkata')::date
         AND LOWER(BTRIM(COALESCE(rod_size, ''))) <> 'dross'
-        AND dispatch_info->>'dispatch_type' IS DISTINCT FROM 'Order Cancel';
+        AND dispatch_info->>'dispatch_type' IS DISTINCT FROM 'Order Cancel'
+      ORDER BY delivery_date ASC NULLS LAST, id ASC;
     `;
 
       const result = await pool.query(query);
 
       return result.rows.map((row) => {
-        const dispatchPlannedDate = getPlannedDeliveryTargetDate(row.delivery_date, WORK_CONFIG);
+        const dispatchPlannedDate = row.delivery_date
+          ? getPlannedDeliveryTargetDate(row.delivery_date, WORK_CONFIG)
+          : null;
 
         return {
           ...row,
@@ -8779,7 +8799,12 @@ AND dispatch_info->>'dispatch_type' IS DISTINCT FROM 'Order Cancel'
 
     -- Actual delivery must be after planned date
     AND (delivery_date::timestamp + INTERVAL '18 hours')
-      < (vehicle_arrangement->>'actual_deliver_date')::timestamptz;
+      < (vehicle_arrangement->>'actual_deliver_date')::timestamptz
+      
+      AND delivery_date::date <= (NOW() AT TIME ZONE 'Asia/Kolkata')::date
+AND ((vehicle_arrangement->>'actual_deliver_date')::timestamptz
+      AT TIME ZONE 'Asia/Kolkata')::date
+    <= (NOW() AT TIME ZONE 'Asia/Kolkata')::date;
 `;
 
       const result = await pool.query(query, [startDate || null, endDate || null]);
@@ -8838,7 +8863,12 @@ AND dispatch_info->>'dispatch_type' IS DISTINCT FROM 'Order Cancel'
         -- Planned date must be before start date
         AND ((delivery_date::timestamp + INTERVAL '18 hours')
             AT TIME ZONE 'Asia/Kolkata')
-            < ($1::date::timestamp AT TIME ZONE 'Asia/Kolkata');
+            < ($1::date::timestamp AT TIME ZONE 'Asia/Kolkata')
+            
+            AND delivery_date::date <= (NOW() AT TIME ZONE 'Asia/Kolkata')::date
+AND ((vehicle_arrangement->>'actual_deliver_date')::timestamptz
+      AT TIME ZONE 'Asia/Kolkata')::date
+    <= (NOW() AT TIME ZONE 'Asia/Kolkata')::date;
     `;
 
       const result = await pool.query(query, [startDate || null, endDate || null]);
@@ -8887,20 +8917,38 @@ AND dispatch_info->>'dispatch_type' IS DISTINCT FROM 'Order Cancel'
 
   async getCrmPendingPaymentsData() {
     try {
+      //   const query = `
+      //   SELECT
+      //     *,
+      //     (vehicle_arrangement->>'actual_deliver_date')::timestamptz
+      //       + INTERVAL '10 days' AS planned_payment_date
+      //   FROM sales_orders
+      //   WHERE vehicle_arrangement->>'actual_deliver_date' IS NOT NULL
+      //     AND payment_status->>'payment_done_at' IS NULL
+      //     AND (
+      //       payment_status IS NULL
+      //       OR payment_status->>'payment_status' IS DISTINCT FROM 'true'
+      //     )
+      //     AND LOWER(BTRIM(COALESCE(rod_size, ''))) <> 'dross'
+      //     AND dispatch_info->>'dispatch_type' IS DISTINCT FROM 'Order Cancel';
+      // `;
+
       const query = `
       SELECT
         *,
-        (vehicle_arrangement->>'actual_deliver_date')::timestamptz
+        NULLIF(BTRIM(vehicle_arrangement->>'actual_deliver_date'), '')::timestamptz
           + INTERVAL '10 days' AS planned_payment_date
       FROM sales_orders
-      WHERE vehicle_arrangement->>'actual_deliver_date' IS NOT NULL
-        AND payment_status->>'payment_done_at' IS NULL
+      WHERE NULLIF(BTRIM(vehicle_arrangement->>'actual_deliver_date'), '') IS NOT NULL
+        AND NULLIF(BTRIM(payment_status->>'payment_done_at'), '') IS NULL
+        AND payment_status->>'payment_status' IS DISTINCT FROM 'true'
         AND (
-          payment_status IS NULL
-          OR payment_status->>'payment_status' IS DISTINCT FROM 'true'
-        )
+          (NULLIF(BTRIM(vehicle_arrangement->>'actual_deliver_date'), '')::timestamptz
+            + INTERVAL '10 days') AT TIME ZONE 'Asia/Kolkata'
+        )::date <= (NOW() AT TIME ZONE 'Asia/Kolkata')::date
         AND LOWER(BTRIM(COALESCE(rod_size, ''))) <> 'dross'
-        AND dispatch_info->>'dispatch_type' IS DISTINCT FROM 'Order Cancel';
+        AND dispatch_info->>'dispatch_type' IS DISTINCT FROM 'Order Cancel'
+      ORDER BY planned_payment_date, id;
     `;
 
       const result = await pool.query(query);
@@ -9002,7 +9050,9 @@ AND dispatch_info->>'dispatch_type' IS DISTINCT FROM 'Order Cancel'
 AND dispatch_info->>'dispatch_type' IS DISTINCT FROM 'Order Cancel'
 
     AND (payment_status->>'payment_done_at')::timestamptz
-      < COALESCE($2::date + 1, 'infinity'::date);
+      < COALESCE($2::date + 1, 'infinity'::date)
+      AND (created_at AT TIME ZONE 'Asia/Kolkata')::date
+  <= (NOW() AT TIME ZONE 'Asia/Kolkata')::date;
 `;
       const result = await pool.query(query, [startDate || null, endDate || null]);
       return result.rows;
@@ -9011,33 +9061,77 @@ AND dispatch_info->>'dispatch_type' IS DISTINCT FROM 'Order Cancel'
     }
   }
 
+  // async getCrmComplaintsDataThisWeek(startDate, endDate) {
+  //   try {
+  //     const query = `
+  // SELECT
+  //   ci.sale_order_id::int AS order_id,
+  //   so.client_name AS vendor_name,
+  //   so.quantity_mt AS quantity,
+  //   so.invoice_and_dispatch->'invoices'->0->>'invoice' AS invoice,
+
+  //   ci.created_at AS received_date,
+  //   ci.description AS issue_details,
+  //   ci.complaint_status AS status,
+  //   ci.documents AS docs,
+  // ci.is_within_tat AS tat_status,
+  // ci.replacement_info AS replacement_info
+
+  // FROM complaint_info ci
+  // LEFT JOIN sales_orders so
+  //   ON so.id = ci.sale_order_id
+
+  //     WHERE ci.created_at >= COALESCE($1::date, '-infinity'::date)
+  //       AND ci.created_at < COALESCE($2::date + 1, 'infinity'::date)
+  //       AND ci.replacement_info IS NULL
+  //        AND LOWER(BTRIM(COALESCE(so.rod_size, ''))) <> 'dross'
+  // AND so.dispatch_info->>'dispatch_type' IS DISTINCT FROM 'Order Cancel';
+  //   `;
+  //     const result = await pool.query(query, [startDate || null, endDate || null]);
+  //     return result.rows;
+  //   } catch (error) {
+  //     throw error;
+  //   }
+  // }
+
   async getCrmComplaintsDataThisWeek(startDate, endDate) {
     try {
       const query = `
-  SELECT
-    ci.sale_order_id::int AS order_id,
-    so.client_name AS vendor_name,
-    so.quantity_mt AS quantity,
-    so.invoice_and_dispatch->'invoices'->0->>'invoice' AS invoice,
+      SELECT
+        ci.complaint_id,
+        ci.sale_order_id::int AS order_id,
+        so.client_name AS vendor_name,
+        so.quantity_mt AS quantity,
+        so.invoice_and_dispatch->'invoices'->0->>'invoice' AS invoice,
 
-    ci.created_at AS received_date,
-    ci.description AS issue_details,
-    ci.complaint_status AS status,
-    ci.documents AS docs,
-	ci.is_within_tat AS tat_status,
-	ci.replacement_info AS replacement_info
+        ci.created_at AS received_date,
+        ci.updated_at AS closed_date,
+        ci.description AS issue_details,
+        ci.complaint_status AS status,
+        ci.documents AS docs,
+        ci.is_within_tat AS tat_status,
+        ci.replacement_info AS replacement_info
 
-  FROM complaint_info ci
-  LEFT JOIN sales_orders so
-    ON so.id = ci.sale_order_id
-
-
-      WHERE ci.created_at >= COALESCE($1::date, '-infinity'::date)
-        AND ci.created_at < COALESCE($2::date + 1, 'infinity'::date)
-        AND ci.replacement_info IS NULL
-         AND LOWER(BTRIM(COALESCE(so.rod_size, ''))) <> 'dross'
-  AND so.dispatch_info->>'dispatch_type' IS DISTINCT FROM 'Order Cancel';
+      FROM public.complaint_info ci
+      LEFT JOIN public.sales_orders so
+        ON so.id = ci.sale_order_id
+      WHERE (
+        (
+          LOWER(BTRIM(COALESCE(ci.complaint_status, ''))) = 'closed'
+          AND ci.updated_at::date >= COALESCE($1::date, '-infinity'::date)
+          AND ci.updated_at::date < COALESCE($2::date + 1, 'infinity'::date)
+        )
+        OR (
+          LOWER(BTRIM(COALESCE(ci.complaint_status, ''))) IN ('open', 'call action done')
+          AND ci.created_at::date >= COALESCE($1::date, '-infinity'::date)
+          AND ci.created_at::date < COALESCE($2::date + 1, 'infinity'::date)
+        )
+      )
+        AND LOWER(BTRIM(COALESCE(so.rod_size, ''))) <> 'dross'
+        AND so.dispatch_info->>'dispatch_type' IS DISTINCT FROM 'Order Cancel'
+      ORDER BY ci.complaint_id;
     `;
+
       const result = await pool.query(query, [startDate || null, endDate || null]);
       return result.rows;
     } catch (error) {
@@ -9071,7 +9165,11 @@ AND dispatch_info->>'dispatch_type' IS DISTINCT FROM 'Order Cancel'
     AND ci.visit_action_related ? 'quantity_replaced'
     AND ci.replacement_info IS NOT NULL
      AND LOWER(BTRIM(COALESCE(so.rod_size, ''))) <> 'dross'
-  AND so.dispatch_info->>'dispatch_type' IS DISTINCT FROM 'Order Cancel';
+  AND so.dispatch_info->>'dispatch_type' IS DISTINCT FROM 'Order Cancel'
+  AND (
+  ((vehicle_arrangement->>'actual_deliver_date')::timestamptz
+    + INTERVAL '10 days') AT TIME ZONE 'Asia/Kolkata'
+)::date <= (NOW() AT TIME ZONE 'Asia/Kolkata')::date;
 `;
       const result = await pool.query(query, [startDate || null, endDate || null]);
       return result.rows;
