@@ -405,6 +405,7 @@ router.post("/save-crm-kpi-manual-values", authMiddleware, o2dController.saveCrm
 
 router.get("/get-daywise-sale-data", o2dController.getDaywiseSaleData);
 router.get("/get-sales-person-performance-data", o2dController.getSalesPersonPerformanceData);
+router.get("/get-average-sale-rate", o2dController.getAverageSaleRate);
 
 // CRM Weekly Report related APIs
 
