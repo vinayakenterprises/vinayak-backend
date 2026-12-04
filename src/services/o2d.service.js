@@ -27,6 +27,7 @@ import {
   getDayWorkingWindow,
 } from "../utils/helpers/helper-functions.js";
 import uploadFileToS3 from "../utils/helpers/uploadSOToS3.js";
+import { ALL_ORDERS_CTE, HISTORICAL_JSON } from "../utils/performance-dashboard-helper.js";
 
 const emailDateTimeFormatter = new Intl.DateTimeFormat("en-IN", {
   timeZone: "Asia/Kolkata",
@@ -4459,38 +4460,18 @@ class O2dService {
   async getDaywiseSaleData({ fromDate, toDate }) {
     try {
       const { rows } = await pool.query(
-        `WITH child_totals AS (
-         SELECT
-           NULLIF(dispatch_info->>'partial_dispatch_from', '')::int AS parent_id,
-           SUM(quantity_mt)        AS child_qty,
-           SUM(quantity_mt * rate) AS child_amount
-         FROM sales_orders
-         WHERE dispatch_info->>'partial_dispatch' = 'true'
-         GROUP BY 1
-       ),
-       parent_orders AS (
-         SELECT
-           so.id,
-           so.created_at,
-           so.quantity_mt + COALESCE(ct.child_qty, 0) AS total_qty,
-           (so.quantity_mt * so.rate) + COALESCE(ct.child_amount, 0) AS total_amount
-         FROM sales_orders so
-         LEFT JOIN child_totals ct ON ct.parent_id = so.id
-         WHERE COALESCE(so.dispatch_info->>'partial_dispatch', 'false') <> 'true'
-       )
+        `${ALL_ORDERS_CTE}
        SELECT
-         TO_CHAR((created_at AT TIME ZONE 'Asia/Kolkata')::date, 'YYYY-MM-DD') AS date,
+         TO_CHAR(order_date, 'YYYY-MM-DD') AS date,
          COUNT(*) AS total_order_count,
          SUM(total_qty) AS total_quantity_mt,
          ROUND(SUM(total_amount) / NULLIF(SUM(total_qty), 0), 2) AS average_rate
-       FROM parent_orders
-       WHERE (created_at AT TIME ZONE 'Asia/Kolkata')::date
-             BETWEEN $1::date AND $2::date
-       GROUP BY (created_at AT TIME ZONE 'Asia/Kolkata')::date
-       ORDER BY (created_at AT TIME ZONE 'Asia/Kolkata')::date DESC;`,
-        [fromDate, toDate]
+       FROM all_orders
+       WHERE order_date BETWEEN $1::date AND $2::date
+       GROUP BY order_date
+       ORDER BY order_date DESC;`,
+        [fromDate, toDate, HISTORICAL_JSON]
       );
-
       return rows;
     } catch (error) {
       console.error("Error loading daywise sale data:", error);
@@ -4501,39 +4482,18 @@ class O2dService {
   async getSalesPersonPerformanceData({ fromDate, toDate }) {
     try {
       const { rows } = await pool.query(
-        `WITH child_totals AS (
-         SELECT
-           NULLIF(dispatch_info->>'partial_dispatch_from', '')::int AS parent_id,
-           SUM(quantity_mt)        AS child_qty,
-           SUM(quantity_mt * rate) AS child_amount
-         FROM sales_orders
-         WHERE dispatch_info->>'partial_dispatch' = 'true'
-         GROUP BY 1
-       ),
-       parent_orders AS (
-         SELECT
-           so.id,
-           so.sales_person_name,
-           so.created_at,
-           so.quantity_mt + COALESCE(ct.child_qty, 0) AS total_qty,
-           (so.quantity_mt * so.rate) + COALESCE(ct.child_amount, 0) AS total_amount
-         FROM sales_orders so
-         LEFT JOIN child_totals ct ON ct.parent_id = so.id
-         WHERE COALESCE(so.dispatch_info->>'partial_dispatch', 'false') <> 'true'
-       )
+        `${ALL_ORDERS_CTE}
        SELECT
          sales_person_name,
          COUNT(*) AS total_order_count,
          SUM(total_qty) AS total_quantity_mt,
          ROUND(SUM(total_amount) / NULLIF(SUM(total_qty), 0), 2) AS average_rate
-       FROM parent_orders
-       WHERE (created_at AT TIME ZONE 'Asia/Kolkata')::date
-             BETWEEN $1::date AND $2::date
+       FROM all_orders
+       WHERE order_date BETWEEN $1::date AND $2::date
        GROUP BY sales_person_name
        ORDER BY total_order_count DESC;`,
-        [fromDate, toDate]
+        [fromDate, toDate, HISTORICAL_JSON]
       );
-
       return rows;
     } catch (error) {
       console.error("Error loading sales person performance data:", error);
@@ -4544,35 +4504,16 @@ class O2dService {
   async getAverageSaleRate({ fromDate, toDate }) {
     try {
       const { rows } = await pool.query(
-        `WITH child_totals AS (
-         SELECT
-           NULLIF(dispatch_info->>'partial_dispatch_from', '')::int AS parent_id,
-           SUM(quantity_mt)        AS child_qty,
-           SUM(quantity_mt * rate) AS child_amount
-         FROM sales_orders
-         WHERE dispatch_info->>'partial_dispatch' = 'true'
-         GROUP BY 1
-       ),
-       parent_orders AS (
-         SELECT
-           so.id,
-           so.created_at,
-           so.quantity_mt + COALESCE(ct.child_qty, 0)                AS total_qty,
-           (so.quantity_mt * so.rate) + COALESCE(ct.child_amount, 0) AS total_amount
-         FROM sales_orders so
-         LEFT JOIN child_totals ct ON ct.parent_id = so.id
-         WHERE COALESCE(so.dispatch_info->>'partial_dispatch', 'false') <> 'true'
-       )
+        `${ALL_ORDERS_CTE}
        SELECT
-         COUNT(*)                                                    AS total_order_count,
-         SUM(total_qty)                                              AS total_quantity_mt,
-         ROUND(SUM(total_amount) / NULLIF(SUM(total_qty), 0), 2)     AS average_rate
-       FROM parent_orders
-       WHERE ($1::date IS NULL OR (created_at AT TIME ZONE 'Asia/Kolkata')::date >= $1::date)
-         AND ($2::date IS NULL OR (created_at AT TIME ZONE 'Asia/Kolkata')::date <= $2::date);`,
-        [fromDate || null, toDate || null]
+         COUNT(*) AS total_order_count,
+         SUM(total_qty) AS total_quantity_mt,
+         ROUND(SUM(total_amount) / NULLIF(SUM(total_qty), 0), 2) AS average_rate
+       FROM all_orders
+       WHERE ($1::date IS NULL OR order_date >= $1::date)
+         AND ($2::date IS NULL OR order_date <= $2::date);`,
+        [fromDate || null, toDate || null, HISTORICAL_JSON]
       );
-
       return rows[0];
     } catch (error) {
       console.error("Error loading average sale rate:", error);
