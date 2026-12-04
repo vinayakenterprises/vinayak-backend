@@ -8670,7 +8670,7 @@ class O2dService {
       FROM sales_orders
       WHERE dispatch_info->>'dispatch_status' IS DISTINCT FROM 'true'
         AND dispatch_info->>'partial_dispatch' IS DISTINCT FROM 'true'
-        AND vehicle_arrangement IS NULL
+        AND NULLIF(BTRIM(vehicle_arrangement->>'actual_deliver_date'), '') IS NULL
         AND LOWER(BTRIM(COALESCE(rod_size, ''))) <> 'dross'
         AND dispatch_info->>'dispatch_type' IS DISTINCT FROM 'Order Cancel';
     `;
