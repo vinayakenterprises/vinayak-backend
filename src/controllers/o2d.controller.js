@@ -921,6 +921,29 @@ class O2dController {
     }
   };
 
+  getClientWeeklySales = async (req, res, next) => {
+    try {
+      const { weekStart } = req.query; // optional, any date inside the desired week
+
+      if (weekStart && !/^\d{4}-\d{2}-\d{2}$/.test(weekStart)) {
+        return res.status(400).json({
+          status: "error",
+          message: "weekStart must be in YYYY-MM-DD format",
+        });
+      }
+
+      const data = await o2dService.getClientWeeklySales({ weekStart });
+
+      return res.status(200).json({
+        status: "success",
+        message: "Client weekly sales retrieved successfully",
+        data,
+      });
+    } catch (error) {
+      next(error);
+    }
+  };
+
   getCrmKpiWeekFreezes = async (req, res, next) => {
     try {
       const role = req.user?.role?.toLowerCase();
