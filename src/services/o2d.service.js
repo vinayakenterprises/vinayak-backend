@@ -4459,22 +4459,35 @@ class O2dService {
   async getDaywiseSaleData({ fromDate, toDate }) {
     try {
       const { rows } = await pool.query(
-        `SELECT
-          TO_CHAR(
-              (created_at AT TIME ZONE 'Asia/Kolkata')::date,
-              'YYYY-MM-DD'
-          ) AS date,
-          COUNT(*) AS total_order_count,
-          SUM(quantity_mt) AS total_quantity_mt,
-          ROUND(
-              SUM(quantity_mt * rate) / NULLIF(SUM(quantity_mt), 0),
-              2
-          ) AS average_rate
-      FROM sales_orders
-      WHERE (created_at AT TIME ZONE 'Asia/Kolkata')::date
-            BETWEEN $1::date AND $2::date
-      GROUP BY (created_at AT TIME ZONE 'Asia/Kolkata')::date
-      ORDER BY (created_at AT TIME ZONE 'Asia/Kolkata')::date DESC;`,
+        `WITH child_totals AS (
+         SELECT
+           NULLIF(dispatch_info->>'partial_dispatch_from', '')::int AS parent_id,
+           SUM(quantity_mt)        AS child_qty,
+           SUM(quantity_mt * rate) AS child_amount
+         FROM sales_orders
+         WHERE dispatch_info->>'partial_dispatch' = 'true'
+         GROUP BY 1
+       ),
+       parent_orders AS (
+         SELECT
+           so.id,
+           so.created_at,
+           so.quantity_mt + COALESCE(ct.child_qty, 0) AS total_qty,
+           (so.quantity_mt * so.rate) + COALESCE(ct.child_amount, 0) AS total_amount
+         FROM sales_orders so
+         LEFT JOIN child_totals ct ON ct.parent_id = so.id
+         WHERE COALESCE(so.dispatch_info->>'partial_dispatch', 'false') <> 'true'
+       )
+       SELECT
+         TO_CHAR((created_at AT TIME ZONE 'Asia/Kolkata')::date, 'YYYY-MM-DD') AS date,
+         COUNT(*) AS total_order_count,
+         SUM(total_qty) AS total_quantity_mt,
+         ROUND(SUM(total_amount) / NULLIF(SUM(total_qty), 0), 2) AS average_rate
+       FROM parent_orders
+       WHERE (created_at AT TIME ZONE 'Asia/Kolkata')::date
+             BETWEEN $1::date AND $2::date
+       GROUP BY (created_at AT TIME ZONE 'Asia/Kolkata')::date
+       ORDER BY (created_at AT TIME ZONE 'Asia/Kolkata')::date DESC;`,
         [fromDate, toDate]
       );
 
@@ -4488,19 +4501,36 @@ class O2dService {
   async getSalesPersonPerformanceData({ fromDate, toDate }) {
     try {
       const { rows } = await pool.query(
-        `SELECT
-          sales_person_name,
-          COUNT(*) AS total_order_count,
-          SUM(quantity_mt) AS total_quantity_mt,
-          ROUND(
-              SUM(quantity_mt * rate) / NULLIF(SUM(quantity_mt), 0),
-              2
-          ) AS average_rate
-      FROM sales_orders
-      WHERE (created_at AT TIME ZONE 'Asia/Kolkata')::date
-            BETWEEN $1::date AND $2::date
-      GROUP BY sales_person_name
-      ORDER BY total_order_count DESC;`,
+        `WITH child_totals AS (
+         SELECT
+           NULLIF(dispatch_info->>'partial_dispatch_from', '')::int AS parent_id,
+           SUM(quantity_mt)        AS child_qty,
+           SUM(quantity_mt * rate) AS child_amount
+         FROM sales_orders
+         WHERE dispatch_info->>'partial_dispatch' = 'true'
+         GROUP BY 1
+       ),
+       parent_orders AS (
+         SELECT
+           so.id,
+           so.sales_person_name,
+           so.created_at,
+           so.quantity_mt + COALESCE(ct.child_qty, 0) AS total_qty,
+           (so.quantity_mt * so.rate) + COALESCE(ct.child_amount, 0) AS total_amount
+         FROM sales_orders so
+         LEFT JOIN child_totals ct ON ct.parent_id = so.id
+         WHERE COALESCE(so.dispatch_info->>'partial_dispatch', 'false') <> 'true'
+       )
+       SELECT
+         sales_person_name,
+         COUNT(*) AS total_order_count,
+         SUM(total_qty) AS total_quantity_mt,
+         ROUND(SUM(total_amount) / NULLIF(SUM(total_qty), 0), 2) AS average_rate
+       FROM parent_orders
+       WHERE (created_at AT TIME ZONE 'Asia/Kolkata')::date
+             BETWEEN $1::date AND $2::date
+       GROUP BY sales_person_name
+       ORDER BY total_order_count DESC;`,
         [fromDate, toDate]
       );
 
