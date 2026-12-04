@@ -4541,6 +4541,45 @@ class O2dService {
     }
   }
 
+  async getAverageSaleRate({ fromDate, toDate }) {
+    try {
+      const { rows } = await pool.query(
+        `WITH child_totals AS (
+         SELECT
+           NULLIF(dispatch_info->>'partial_dispatch_from', '')::int AS parent_id,
+           SUM(quantity_mt)        AS child_qty,
+           SUM(quantity_mt * rate) AS child_amount
+         FROM sales_orders
+         WHERE dispatch_info->>'partial_dispatch' = 'true'
+         GROUP BY 1
+       ),
+       parent_orders AS (
+         SELECT
+           so.id,
+           so.created_at,
+           so.quantity_mt + COALESCE(ct.child_qty, 0)                AS total_qty,
+           (so.quantity_mt * so.rate) + COALESCE(ct.child_amount, 0) AS total_amount
+         FROM sales_orders so
+         LEFT JOIN child_totals ct ON ct.parent_id = so.id
+         WHERE COALESCE(so.dispatch_info->>'partial_dispatch', 'false') <> 'true'
+       )
+       SELECT
+         COUNT(*)                                                    AS total_order_count,
+         SUM(total_qty)                                              AS total_quantity_mt,
+         ROUND(SUM(total_amount) / NULLIF(SUM(total_qty), 0), 2)     AS average_rate
+       FROM parent_orders
+       WHERE ($1::date IS NULL OR (created_at AT TIME ZONE 'Asia/Kolkata')::date >= $1::date)
+         AND ($2::date IS NULL OR (created_at AT TIME ZONE 'Asia/Kolkata')::date <= $2::date);`,
+        [fromDate || null, toDate || null]
+      );
+
+      return rows[0];
+    } catch (error) {
+      console.error("Error loading average sale rate:", error);
+      throw error;
+    }
+  }
+
   async getCrmKpiWeekFreezes() {
     const { rows } = await pool.query(`
     SELECT
