@@ -897,6 +897,30 @@ class O2dController {
     }
   };
 
+  getAverageSaleRate = async (req, res, next) => {
+    try {
+      const { fromDate, toDate } = req.query;
+
+      // dates are optional, but if one is given both must be given
+      if ((fromDate && !toDate) || (!fromDate && toDate)) {
+        return res.status(400).json({
+          status: "error",
+          message: "Provide both fromDate and toDate, or neither",
+        });
+      }
+
+      const data = await o2dService.getAverageSaleRate({ fromDate, toDate });
+
+      return res.status(200).json({
+        status: "success",
+        message: "Average sale rate retrieved successfully",
+        data,
+      });
+    } catch (error) {
+      next(error);
+    }
+  };
+
   getCrmKpiWeekFreezes = async (req, res, next) => {
     try {
       const role = req.user?.role?.toLowerCase();
