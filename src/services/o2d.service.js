@@ -4481,6 +4481,23 @@ class O2dService {
     }
   }
 
+  async getSalesPersonPerformanceData({ fromDate, toDate }) {
+    try {
+      const { rows } = await pool.query(
+        `select sales_person_name, count(*) as total_order_count, 
+        sum(quantity_mt), round(avg(rate), 2) as average_rate from sales_orders 
+        where (created_at at time zone 'Asia/Kolkata')::date between ($1::date) and ($2::date) 
+        group by sales_person_name`,
+        [fromDate, toDate]
+      );
+
+      return rows;
+    } catch (error) {
+      console.error("Error loading sales person performance data:", error);
+      throw error;
+    }
+  }
+
   async getCrmKpiWeekFreezes() {
     const { rows } = await pool.query(`
     SELECT
