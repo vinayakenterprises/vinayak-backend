@@ -4465,7 +4465,11 @@ class O2dService {
               'YYYY-MM-DD'
           ) AS date,
           COUNT(*) AS total_order_count,
-          ROUND(AVG(rate), 2) AS average_rate
+          SUM(quantity_mt) AS total_quantity_mt,
+          ROUND(
+              SUM(quantity_mt * rate) / NULLIF(SUM(quantity_mt), 0),
+              2
+          ) AS average_rate
       FROM sales_orders
       WHERE (created_at AT TIME ZONE 'Asia/Kolkata')::date
             BETWEEN $1::date AND $2::date
@@ -4484,10 +4488,19 @@ class O2dService {
   async getSalesPersonPerformanceData({ fromDate, toDate }) {
     try {
       const { rows } = await pool.query(
-        `select sales_person_name, count(*) as total_order_count, 
-        sum(quantity_mt), round(avg(rate), 2) as average_rate from sales_orders 
-        where (created_at at time zone 'Asia/Kolkata')::date between ($1::date) and ($2::date) 
-        group by sales_person_name`,
+        `SELECT
+          sales_person_name,
+          COUNT(*) AS total_order_count,
+          SUM(quantity_mt) AS total_quantity_mt,
+          ROUND(
+              SUM(quantity_mt * rate) / NULLIF(SUM(quantity_mt), 0),
+              2
+          ) AS average_rate
+      FROM sales_orders
+      WHERE (created_at AT TIME ZONE 'Asia/Kolkata')::date
+            BETWEEN $1::date AND $2::date
+      GROUP BY sales_person_name
+      ORDER BY total_order_count DESC;`,
         [fromDate, toDate]
       );
 
@@ -5739,7 +5752,7 @@ class O2dService {
     try {
       if (typeof pdfUrl !== "string" || !pdfUrl.trim()) {
         throw new Error("SO order update stopped because the PDF URL is missing.");
-      } 
+      }
 
       const crmQuery = `
       SELECT c.crm 
