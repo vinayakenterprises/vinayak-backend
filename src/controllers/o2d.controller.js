@@ -427,6 +427,7 @@ class O2dController {
         dispatchType,
         delayReason,
         search,
+        receivingProofPending,
       } = req.query;
       const result = await o2dService.getAssignedSOByCRM(
         userId,
@@ -437,7 +438,8 @@ class O2dController {
         orderStatus,
         dispatchType,
         delayReason,
-        search
+        search,
+        receivingProofPending === "true"
       );
       return res.status(200).json({
         status: "success",
