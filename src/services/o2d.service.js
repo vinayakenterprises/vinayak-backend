@@ -4521,6 +4521,59 @@ class O2dService {
     }
   }
 
+  async getClientWeeklySales({ weekStart }) {
+    try {
+      const { rows } = await pool.query(
+        `WITH child_totals AS (
+         SELECT
+           NULLIF(dispatch_info->>'partial_dispatch_from', '')::int AS parent_id,
+           SUM(quantity_mt) AS child_qty
+         FROM sales_orders
+         WHERE dispatch_info->>'partial_dispatch' = 'true'
+         GROUP BY 1
+       ),
+       parent_orders AS (
+         SELECT
+           so.client_name,
+           (so.created_at AT TIME ZONE 'Asia/Kolkata')::date AS order_date,
+           so.quantity_mt + COALESCE(ct.child_qty, 0)        AS total_qty
+         FROM sales_orders so
+         LEFT JOIN child_totals ct ON ct.parent_id = so.id
+         WHERE COALESCE(so.dispatch_info->>'partial_dispatch', 'false') <> 'true'
+       ),
+       week_range AS (
+         -- Monday of the week containing the given date (defaults to current week, IST)
+         SELECT
+           d - (EXTRACT(ISODOW FROM d)::int - 1) AS week_start,
+           d - (EXTRACT(ISODOW FROM d)::int - 1) + 6 AS week_end
+         FROM (
+           SELECT COALESCE($1::date, (NOW() AT TIME ZONE 'Asia/Kolkata')::date) AS d
+         ) x
+       )
+       SELECT
+         po.client_name,
+         TO_CHAR(MAX(po.order_date), 'YYYY-MM-DD') AS last_order_date,
+         COALESCE(
+           SUM(po.total_qty) FILTER (
+             WHERE po.order_date BETWEEN wr.week_start AND wr.week_end
+           ), 0
+         ) AS week_total_quantity_mt,
+         TO_CHAR(wr.week_start, 'YYYY-MM-DD') AS week_start,
+         TO_CHAR(wr.week_end,   'YYYY-MM-DD') AS week_end
+       FROM parent_orders po
+       CROSS JOIN week_range wr
+       GROUP BY po.client_name, wr.week_start, wr.week_end
+       ORDER BY week_total_quantity_mt DESC, MAX(po.order_date) DESC;`,
+        [weekStart || null]
+      );
+
+      return rows;
+    } catch (error) {
+      console.error("Error loading client weekly sales:", error);
+      throw error;
+    }
+  }
+
   async getCrmKpiWeekFreezes() {
     const { rows } = await pool.query(`
     SELECT
