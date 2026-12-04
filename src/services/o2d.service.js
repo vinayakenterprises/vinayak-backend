@@ -3,6 +3,7 @@ import config from "../config/env.js";
 import { HTTP_STATUS, ORDER_STAGES } from "../utils/constants.js";
 import { emitToUser } from "../utils/socket.js";
 import { createNotification } from "./notification.service.js";
+import errorLogsService from "./errorLogs.service.js";
 import { sendMail } from "./mail.service.js";
 import { ForbiddenError, BadRequestError } from "../errors/customErrors.js";
 import crypto from "node:crypto";
@@ -4455,6 +4456,31 @@ class O2dService {
     }
   }
 
+  async getDaywiseSaleData({ fromDate, toDate }) {
+    try {
+      const { rows } = await pool.query(
+        `SELECT
+          TO_CHAR(
+              (created_at AT TIME ZONE 'Asia/Kolkata')::date,
+              'YYYY-MM-DD'
+          ) AS date,
+          COUNT(*) AS total_order_count,
+          ROUND(AVG(rate), 2) AS average_rate
+      FROM sales_orders
+      WHERE (created_at AT TIME ZONE 'Asia/Kolkata')::date
+            BETWEEN $1::date AND $2::date
+      GROUP BY (created_at AT TIME ZONE 'Asia/Kolkata')::date
+      ORDER BY (created_at AT TIME ZONE 'Asia/Kolkata')::date DESC;`,
+        [fromDate, toDate]
+      );
+
+      return rows;
+    } catch (error) {
+      console.error("Error loading daywise sale data:", error);
+      throw error;
+    }
+  }
+
   async getCrmKpiWeekFreezes() {
     const { rows } = await pool.query(`
     SELECT
@@ -5691,10 +5717,12 @@ class O2dService {
   }
 
   async completeSOGenerationRequestFromTally(id, userId, document_url, sale_order) {
+    const pdfUrl = document_url;
+
     try {
-      if (typeof document_url !== "string" || !document_url.trim()) {
+      if (typeof pdfUrl !== "string" || !pdfUrl.trim()) {
         throw new Error("SO order update stopped because the PDF URL is missing.");
-      }
+      } 
 
       const crmQuery = `
       SELECT c.crm 
@@ -5742,7 +5770,7 @@ class O2dService {
       const { rows } = await pool.query(query, [
         id,
         userId,
-        document_url,
+        pdfUrl,
         crmId,
         soGenerationComplete,
         JSON.stringify(sale_order),
@@ -5770,6 +5798,26 @@ class O2dService {
       return rows[0];
     } catch (error) {
       console.log("error in completing so generation request from tally: ", error);
+      try {
+        await errorLogsService.createErrorLog(
+          "so-orders-from-tally",
+          error.message || "Failed to save Tally sales order.",
+          {
+            orderId: id,
+            userId,
+            pdfUrl: pdfUrl || null,
+            saleOrder: sale_order,
+            error: {
+              name: error.name,
+              message: error.message,
+              code: error.code,
+              stack: error.stack,
+            },
+          }
+        );
+      } catch (logError) {
+        console.error("Failed to save Tally SO error details:", logError);
+      }
       throw error;
     }
   }

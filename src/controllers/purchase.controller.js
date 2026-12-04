@@ -270,100 +270,7 @@ class PurchaseController {
   /**
    * Add a new material receiving entry to public.material_received_information
    */
-  addMaterialReceiveEntry = async (req, res, next) => {
-    try {
-      const purchaseId = parseInt(req.body.purchase_id || req.body.id, 10);
-      if (!purchaseId) {
-        return res.status(HTTP_STATUS.BAD_REQUEST).json({
-          status: "error",
-          message: "purchase_id is required",
-        });
-      }
-      const {
-        material_receive_date_planned,
-        material_receive_date_actual,
-        material_received_qty,
-        rate,
-        balance,
-        status,
-        invoice_number,
-      } = req.body;
-      const files = req.files || {};
 
-      const clientInvoiceFile = files.client_invoice?.[0];
-
-      if (!clientInvoiceFile) {
-        return res.status(HTTP_STATUS.BAD_REQUEST).json({
-          status: "error",
-          message: "Client Invoice PDF is required",
-        });
-      }
-
-      if (
-        clientInvoiceFile.mimetype !== "application/pdf" &&
-        !clientInvoiceFile.originalname?.toLowerCase().endsWith(".pdf")
-      ) {
-        return res.status(HTTP_STATUS.BAD_REQUEST).json({
-          status: "error",
-          message: "Client Invoice must be a PDF",
-        });
-      }
-      // 1. Upload files to S3 using your uploadFileToS3 helper
-      let kanta_parchi_url = null;
-      let loaded_vehicle_image_url = null;
-      let driver_photo_url = null;
-      const companyName = process.env.COMPANY_NAME || "default-company";
-
-      const clientInvoiceUrl = await uploadFileToS3(
-        clientInvoiceFile,
-        `${companyName}/purchase-orders/${purchaseId}/deo/client-invoice`
-      );
-
-      if (files.kanta_parchi?.[0]) {
-        kanta_parchi_url = await uploadFileToS3(
-          files.kanta_parchi[0],
-          `${companyName}/purchase-orders/${purchaseId}/deo/kanta-parchi-document`
-        );
-      }
-      if (files.loaded_vehicle_image?.[0]) {
-        loaded_vehicle_image_url = await uploadFileToS3(
-          files.loaded_vehicle_image[0],
-          `${companyName}/purchase-orders/${purchaseId}/deo/loaded-vehicle-image`
-        );
-      }
-      if (files.driver_photo?.[0]) {
-        driver_photo_url = await uploadFileToS3(
-          files.driver_photo[0],
-          `${companyName}/purchase-orders/${purchaseId}/deo/driver-photo`
-        );
-      }
-      // 2. Pass the resolved S3 URLs to the service
-      const updatedPurchase = await purchaseService.addMaterialReceiveEntry({
-        purchaseId,
-        kanta_parchi_url,
-        loaded_vehicle_image_url,
-        driver_photo_url,
-        documents: {
-          client_invoice: clientInvoiceUrl,
-        },
-        material_receive_date_planned,
-        material_receive_date_actual,
-        material_received_qty,
-        rate,
-        balance,
-        status,
-        user: req.user,
-        invoice_number,
-      });
-      return res.status(HTTP_STATUS.OK).json({
-        status: "success",
-        message: "Material receiving entry added successfully",
-        data: updatedPurchase,
-      });
-    } catch (err) {
-      next(err);
-    }
-  };
   /**
    * Submit Quality Inspection for a material receiving entry
    */
@@ -630,6 +537,223 @@ class PurchaseController {
       return res.status(HTTP_STATUS.OK).json({
         status: "success",
         data: updated,
+      });
+    } catch (err) {
+      next(err);
+    }
+  };
+
+  // 1. NEW: Step 1 - Vendor Dispatch (Kanta Parchi, Loaded Vehicle, Driver Photo, Invoice, Invoice No, Rate, Dispatched Qty)
+  addVehicleDispatchEntry = async (req, res, next) => {
+    try {
+      const purchaseId = parseInt(req.body.purchase_id || req.body.id, 10);
+      if (!purchaseId) {
+        return res.status(HTTP_STATUS.BAD_REQUEST).json({
+          status: "error",
+          message: "purchase_id is required",
+        });
+      }
+
+      const { material_receive_date_planned, dispatched_quantity, rate, invoice_number } = req.body;
+
+      const trimmedInvoiceNumber = (invoice_number || "").trim();
+      if (!trimmedInvoiceNumber) {
+        return res.status(HTTP_STATUS.BAD_REQUEST).json({
+          status: "error",
+          message: "Invoice number is required",
+        });
+      }
+
+      const parsedDispatchedQty = parseFloat(dispatched_quantity);
+      if (!Number.isFinite(parsedDispatchedQty) || parsedDispatchedQty <= 0) {
+        return res.status(HTTP_STATUS.BAD_REQUEST).json({
+          status: "error",
+          message: "Valid dispatched_quantity (> 0) is required",
+        });
+      }
+
+      const parsedRate = parseFloat(rate);
+      if (!Number.isFinite(parsedRate) || parsedRate < 0) {
+        return res.status(HTTP_STATUS.BAD_REQUEST).json({
+          status: "error",
+          message: "Valid rate (>= 0) is required",
+        });
+      }
+
+      const files = req.files || {};
+      const clientInvoiceFile = files.client_invoice?.[0];
+      const kantaParchiFile = files.kanta_parchi?.[0];
+      const loadedVehicleFile = files.loaded_vehicle_image?.[0];
+      const driverPhotoFile = files.driver_photo?.[0];
+
+      if (!kantaParchiFile || !loadedVehicleFile || !driverPhotoFile || !clientInvoiceFile) {
+        return res.status(HTTP_STATUS.BAD_REQUEST).json({
+          status: "error",
+          message:
+            "Kanta Parchi, Loaded Vehicle Image, Driver Photo, and Client Invoice PDF are required",
+        });
+      }
+
+      if (
+        clientInvoiceFile.mimetype !== "application/pdf" &&
+        !clientInvoiceFile.originalname?.toLowerCase().endsWith(".pdf")
+      ) {
+        return res.status(HTTP_STATUS.BAD_REQUEST).json({
+          status: "error",
+          message: "Client Invoice must be a PDF",
+        });
+      }
+
+      const companyName = process.env.COMPANY_NAME || "default-company";
+
+      const clientInvoiceUrl = await uploadFileToS3(
+        clientInvoiceFile,
+        `${companyName}/purchase-orders/${purchaseId}/deo/client-invoice`
+      );
+
+      const kanta_parchi_url = await uploadFileToS3(
+        kantaParchiFile,
+        `${companyName}/purchase-orders/${purchaseId}/deo/kanta-parchi-document`
+      );
+
+      const loaded_vehicle_image_url = await uploadFileToS3(
+        loadedVehicleFile,
+        `${companyName}/purchase-orders/${purchaseId}/deo/loaded-vehicle-image`
+      );
+
+      const driver_photo_url = await uploadFileToS3(
+        driverPhotoFile,
+        `${companyName}/purchase-orders/${purchaseId}/deo/driver-photo`
+      );
+
+      const updatedPurchase = await purchaseService.addVehicleDispatchEntry({
+        purchaseId,
+        kanta_parchi_url,
+        loaded_vehicle_image_url,
+        driver_photo_url,
+        documents: {
+          client_invoice: clientInvoiceUrl,
+        },
+        material_receive_date_planned,
+        dispatched_quantity: parsedDispatchedQty,
+        rate: parsedRate,
+        invoice_number: trimmedInvoiceNumber,
+        user: req.user,
+      });
+
+      return res.status(HTTP_STATUS.OK).json({
+        status: "success",
+        message: "Vehicle dispatch entry added successfully",
+        data: updatedPurchase,
+      });
+    } catch (err) {
+      next(err);
+    }
+  };
+
+  // 2. NEW: Fetch Dispatched Entries Pending Material Receiving
+  getPendingReceivingData = async (req, res, next) => {
+    try {
+      const page = Math.max(1, parseInt(req.body.page || req.query.page, 10) || 1);
+      const pageSize = Math.max(
+        1,
+        Math.min(100, parseInt(req.body.pageSize || req.query.pageSize, 10) || 10)
+      );
+      const search = (req.body.search || req.query.search || "").trim();
+
+      const { rows, totalItems } = await purchaseService.getPendingReceivingData({
+        page,
+        pageSize,
+        search,
+      });
+
+      return res.status(HTTP_STATUS.OK).json({
+        status: "success",
+        data: rows,
+        pagination: {
+          page,
+          pageSize,
+          totalItems,
+          totalPages: Math.ceil(totalItems / pageSize),
+          hasNextPage: page * pageSize < totalItems,
+          hasPreviousPage: page > 1,
+        },
+      });
+    } catch (err) {
+      next(err);
+    }
+  };
+
+  // 3. UPDATED: Step 2 - Complete Material Receiving on an existing Dispatched row
+  addMaterialReceiveEntry = async (req, res, next) => {
+    try {
+      const receivingId = parseInt(req.body.receiving_id || req.body.id, 10);
+      const purchaseId = req.body.purchase_id ? parseInt(req.body.purchase_id, 10) : null;
+
+      if (!receivingId) {
+        return res.status(HTTP_STATUS.BAD_REQUEST).json({
+          status: "error",
+          message: "receiving_id is required",
+        });
+      }
+
+      const {
+        material_receive_date_planned,
+        material_receive_date_actual,
+        material_received_qty,
+        rate,
+        balance,
+        status,
+      } = req.body;
+
+      const parsedQty = parseFloat(material_received_qty);
+      if (!Number.isFinite(parsedQty) || parsedQty < 0) {
+        return res.status(HTTP_STATUS.BAD_REQUEST).json({
+          status: "error",
+          message: "Valid material_received_qty (>= 0) is required",
+        });
+      }
+
+      const parsedRate = parseFloat(rate);
+      if (!Number.isFinite(parsedRate) || parsedRate < 0) {
+        return res.status(HTTP_STATUS.BAD_REQUEST).json({
+          status: "error",
+          message: "Valid rate (>= 0) is required",
+        });
+      }
+
+      const parsedBalance =
+        balance !== undefined && balance !== null && balance !== "" ? parseFloat(balance) : 0;
+      if (!Number.isFinite(parsedBalance)) {
+        return res.status(HTTP_STATUS.BAD_REQUEST).json({
+          status: "error",
+          message: "Valid balance is required",
+        });
+      }
+
+      if (!["Partial", "Complete"].includes(status)) {
+        return res.status(HTTP_STATUS.BAD_REQUEST).json({
+          status: "error",
+          message: "status must be 'Partial' or 'Complete'",
+        });
+      }
+
+      const updatedPurchase = await purchaseService.addMaterialReceiveEntry({
+        receivingId,
+        purchaseId,
+        material_receive_date_planned,
+        material_receive_date_actual,
+        material_received_qty: parsedQty,
+        rate: parsedRate,
+        balance: parsedBalance,
+        status,
+        user: req.user,
+      });
+
+      return res.status(HTTP_STATUS.OK).json({
+        status: "success",
+        message: "Material receiving completed successfully",
+        data: updatedPurchase,
       });
     } catch (err) {
       next(err);

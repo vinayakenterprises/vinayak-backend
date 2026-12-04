@@ -845,6 +845,32 @@ class O2dController {
     }
   };
 
+  getDaywiseSaleData = async (req, res, next) => {
+    try {
+      const { fromDate, toDate } = req.query;
+
+      if (!fromDate || !toDate) {
+        return res.status(400).json({
+          status: "error",
+          message: "fromDate and toDate are required",
+        });
+      }
+
+      const data = await o2dService.getDaywiseSaleData({
+        fromDate,
+        toDate,
+      });
+
+      return res.status(200).json({
+        status: "success",
+        message: "Daywise Sale Data retrieved successfully",
+        data,
+      });
+    } catch (error) {
+      next(error);
+    }
+  };
+
   getCrmKpiWeekFreezes = async (req, res, next) => {
     try {
       const role = req.user?.role?.toLowerCase();
