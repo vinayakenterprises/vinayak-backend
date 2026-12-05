@@ -655,30 +655,6 @@ class O2dController {
     }
   };
 
-  getCrmKpiTotalDispatchPlanByDate = async (req, res, next) => {
-    try {
-      const role = req.user?.role?.toLowerCase();
-      const department = req.user?.department?.toLowerCase();
-
-      if (department !== "admin" || !["admin", "executive assistant"].includes(role)) {
-        return res.status(403).json({
-          status: "fail",
-          message: "Admin access required",
-        });
-      }
-
-      const data = await o2dService.getCrmKpiTotalDispatchPlanByDate();
-
-      return res.status(200).json({
-        status: "success",
-        message: "Total Dispatch plan retrieved successfully",
-        data,
-      });
-    } catch (error) {
-      next(error);
-    }
-  };
-
   getCrmKpiTotalDispatchActualByDate = async (req, res, next) => {
     try {
       const role = req.user?.role?.toLowerCase();
@@ -2564,7 +2540,9 @@ class O2dController {
         });
       }
 
-      const result = await o2dService.getCrmPendingDispatchData();
+      const { startDate = null, endDate = null } = req.query;
+
+      const result = await o2dService.getCrmPendingDispatchData(startDate, endDate);
 
       return res.status(200).json({
         status: "success",
@@ -2721,6 +2699,58 @@ class O2dController {
         status: "success",
         message: "CRM replacements data fetched successfully",
         data: result,
+      });
+    } catch (error) {
+      next(error);
+    }
+  };
+
+  // CRM Weekly Report Controllers End
+
+  // getCrmKpiTotalDispatchPlanByDate = async (req, res, next) => {
+  //   try {
+  //     const role = req.user?.role?.toLowerCase();
+  //     const department = req.user?.department?.toLowerCase();
+
+  //     if (department !== "admin" || !["admin", "executive assistant"].includes(role)) {
+  //       return res.status(403).json({
+  //         status: "fail",
+  //         message: "Admin access required",
+  //       });
+  //     }
+
+  //     const data = await o2dService.getCrmKpiTotalDispatchPlanByDate();
+
+  //     return res.status(200).json({
+  //       status: "success",
+  //       message: "Total Dispatch plan retrieved successfully",
+  //       data,
+  //     });
+  //   } catch (error) {
+  //     next(error);
+  //   }
+  // };
+
+  getCrmKpiTotalDispatchPlanByDate = async (req, res, next) => {
+    try {
+      const role = req.user?.role?.toLowerCase();
+      const department = req.user?.department?.toLowerCase();
+
+      if (department !== "admin" || !["admin", "executive assistant"].includes(role)) {
+        return res.status(403).json({
+          status: "fail",
+          message: "Admin access required",
+        });
+      }
+
+      const { startDate = null, endDate = null } = req.query;
+
+      const data = await o2dService.getCrmKpiTotalDispatchPlanByDate(startDate, endDate);
+
+      return res.status(200).json({
+        status: "success",
+        message: "Total Dispatch plan retrieved successfully",
+        data,
       });
     } catch (error) {
       next(error);
