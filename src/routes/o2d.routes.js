@@ -468,4 +468,6 @@ router.put("/bulk-upsert-client-weekly-plans", o2dController.bulkUpsertClientWee
 router.get("/get-client-followup-history/:customerId", o2dController.getClientFollowupHistory);
 router.patch("/update-customer-category/:customerId", o2dController.updateCustomerCategory);
 
+router.post("/save-crm-kpi-monthly-values", authMiddleware, o2dController.saveCrmKpiMonthlyValues);
+
 export default router;

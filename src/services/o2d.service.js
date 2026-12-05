@@ -3979,7 +3979,7 @@ class O2dService {
         let onTime = false;
 
         if (row.actual_dispatch_date) {
-          const plannedDeadline = addWorkingHours(row.actual_dispatch_date, 90);
+          const plannedDeadline = addWorkingHours(row.actual_dispatch_date, 99);
 
           if (!plannedDeadline) {
             throw new Error(
@@ -4311,7 +4311,9 @@ class O2dService {
     TO_CHAR(week_start, 'DD-MM-YYYY') AS weekstart,
     promised_data AS "promisedData",
     COALESCE("planNew", '{}'::jsonb) AS "planNew",
-    COALESCE("actualNew", '{}'::jsonb) AS "actualNew"
+    COALESCE("actualNew", '{}'::jsonb) AS "actualNew",
+    COALESCE("monthPlanNew", '{}'::jsonb) AS "monthPlanNew",
+    COALESCE("monthActualNew", '{}'::jsonb) AS "monthActualNew"
   FROM public.crm_kpi_promises
   ORDER BY week_start;
 `;
@@ -4528,6 +4530,102 @@ class O2dService {
       await client.query("COMMIT");
 
       return { saved: values.length };
+    } catch (error) {
+      await client.query("ROLLBACK");
+      throw error;
+    } finally {
+      client.release();
+    }
+  }
+
+  async saveCrmKpiMonthlyValues(values) {
+    const metricIds = new Set([
+      "otd",
+      "otd_ontime",
+      "delclient",
+      "delfactory",
+      "paycoll",
+      "paycoll_ontime",
+      "total_crm_complaints",
+      "open_complaints",
+      "closed_complaints",
+      "avg_closing_days",
+      "matret",
+      "qty_replaced",
+    ]);
+
+    if (!Array.isArray(values) || values.length !== 1) {
+      throw new BadRequestError("Exactly one monthly KPI update is required.");
+    }
+
+    const entry = values[0];
+    const { monthStart } = entry || {};
+
+    if (
+      typeof monthStart !== "string" ||
+      !/^\d{4}-\d{2}-01$/.test(monthStart) ||
+      Number(monthStart.slice(5, 7)) < 1 ||
+      Number(monthStart.slice(5, 7)) > 12
+    ) {
+      throw new BadRequestError("monthStart must be the first day of a valid month.");
+    }
+
+    for (const field of ["monthPlanNew", "monthActualNew"]) {
+      const fieldValues = entry[field];
+
+      if (!fieldValues || typeof fieldValues !== "object" || Array.isArray(fieldValues)) {
+        throw new BadRequestError(`${field} must be an object.`);
+      }
+
+      for (const [metricId, value] of Object.entries(fieldValues)) {
+        if (!metricIds.has(metricId)) {
+          throw new BadRequestError(`Unknown KPI metric: ${metricId}.`);
+        }
+
+        if (value !== null && (typeof value !== "number" || !Number.isFinite(value))) {
+          throw new BadRequestError(`${field}.${metricId} must be a number or null.`);
+        }
+      }
+    }
+
+    const client = await pool.connect();
+
+    try {
+      await client.query("BEGIN");
+
+      await client.query(
+        `
+      INSERT INTO public.crm_kpi_promises AS existing (
+        week_start,
+        promised_data,
+        "planNew",
+        "actualNew",
+        "monthPlanNew",
+        "monthActualNew"
+      )
+      VALUES (
+        $1::date,
+        '{}'::jsonb,
+        '{}'::jsonb,
+        '{}'::jsonb,
+        $2::jsonb,
+        $3::jsonb
+      )
+      ON CONFLICT (week_start)
+      DO UPDATE SET
+        "monthPlanNew" =
+          COALESCE(existing."monthPlanNew", '{}'::jsonb)
+          || EXCLUDED."monthPlanNew",
+        "monthActualNew" =
+          COALESCE(existing."monthActualNew", '{}'::jsonb)
+          || EXCLUDED."monthActualNew",
+        updated_at = NOW();
+      `,
+        [monthStart, JSON.stringify(entry.monthPlanNew), JSON.stringify(entry.monthActualNew)]
+      );
+
+      await client.query("COMMIT");
+      return { saved: 1 };
     } catch (error) {
       await client.query("ROLLBACK");
       throw error;
@@ -9262,7 +9360,7 @@ class O2dService {
           so.*,
           osr.invoice_no,
           osr.invoice_date::date AS invoice_date,
-          (osr.invoice_date::date + 10)::text AS planned_payment_date,
+          (osr.invoice_date::date + 11)::text AS planned_payment_date,
           osr.balance AS pending_balance,
           osr.is_collected
         FROM public.overdue_summary_report osr
@@ -9273,7 +9371,7 @@ class O2dService {
           AND osr.invoice_no IS NOT NULL
           AND BTRIM(osr.invoice_no::text) <> ''
           AND osr.invoice_date IS NOT NULL
-          AND (osr.invoice_date::date + 10) <= (NOW() AT TIME ZONE 'Asia/Kolkata')::date
+          AND (osr.invoice_date::date + 11) <= (NOW() AT TIME ZONE 'Asia/Kolkata')::date
           AND LOWER(BTRIM(COALESCE(so.dispatch_type, ''))) <> 'advance'
           AND LOWER(BTRIM(COALESCE(so.rod_size, ''))) <> 'dross'
           AND COALESCE(BTRIM(so.dispatch_info->>'dispatch_type'), '') <> 'Order Cancel'
@@ -9435,6 +9533,8 @@ class O2dService {
         WITH normalized_payments AS (
           SELECT
             so.*,
+            COALESCE(balance_summary.pending_balance, 0) AS pending_balance,
+            
             (NULLIF(BTRIM(so.vehicle_arrangement->>'actual_deliver_date'), '')::timestamptz
               AT TIME ZONE 'Asia/Kolkata') AS actual_deliver_date,
             ((NULLIF(BTRIM(so.vehicle_arrangement->>'actual_deliver_date'), '')::timestamptz
@@ -9442,6 +9542,15 @@ class O2dService {
             (NULLIF(BTRIM(so.payment_status->>'payment_done_at'), '')::timestamptz
               AT TIME ZONE 'Asia/Kolkata') AS actual_payment_date
           FROM public.sales_orders so
+
+          LEFT JOIN LATERAL (
+              SELECT SUM(osr.balance) AS pending_balance
+              FROM public.overdue_summary_report osr
+              WHERE osr.sale_order_id = so.id
+                AND osr.is_deleted = false
+                AND osr.is_collected = false
+            ) balance_summary ON TRUE
+
           WHERE NULLIF(BTRIM(so.vehicle_arrangement->>'actual_deliver_date'), '') IS NOT NULL
             AND NULLIF(BTRIM(so.payment_status->>'payment_done_at'), '') IS NOT NULL
             AND so.payment_status->>'payment_status' = 'true'
