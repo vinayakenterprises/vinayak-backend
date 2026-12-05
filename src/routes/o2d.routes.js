@@ -458,4 +458,6 @@ router.get(
   o2dController.getCrmReplacementsDataThisWeek
 );
 
+router.post("/save-crm-kpi-monthly-values", authMiddleware, o2dController.saveCrmKpiMonthlyValues);
+
 export default router;
