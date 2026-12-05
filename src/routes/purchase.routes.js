@@ -26,6 +26,8 @@ router.post(
   purchaseController.completePOCreationFromTally
 );
 
+router.post("/material-receipts-from-tally", purchaseController.receiveMaterialReceiptsFromTally);
+
 router.post(
   "/completed-po-from-tally",
   authMiddleware,
