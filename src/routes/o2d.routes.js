@@ -465,8 +465,10 @@ router.get("/get-client-weekly-sales", o2dController.getClientWeeklySales);
 router.get("/get-client-weekly-dashboard", o2dController.getClientWeeklyDashboard);
 router.put("/upsert-client-weekly-plan", o2dController.upsertClientWeeklyPlan);
 router.put("/bulk-upsert-client-weekly-plans", o2dController.bulkUpsertClientWeeklyPlans);
+router.get("/get-weekly-followup-history", o2dController.getWeeklyFollowupHistory);
 router.get("/get-client-followup-history/:customerId", o2dController.getClientFollowupHistory);
 router.patch("/update-customer-category/:customerId", o2dController.updateCustomerCategory);
+router.put("/upsert-weekly-followup-column", o2dController.upsertWeeklyFollowupColumn);
 
 router.post("/save-crm-kpi-monthly-values", authMiddleware, o2dController.saveCrmKpiMonthlyValues);
 

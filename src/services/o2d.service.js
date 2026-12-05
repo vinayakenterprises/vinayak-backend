@@ -10168,241 +10168,200 @@ class O2dService {
   //   }
   // }
 
-  async getClientWeeklyDashboard({ weekStart, p1Start, p1End, p2Start, p2End, category }) {
+  async getClientWeeklyDashboard({ weekStart, category }) {
     try {
       const metaQuery = pool.query(
         `WITH week_range AS (
+           SELECT
+             d - (EXTRACT(ISODOW FROM d)::int - 1) - 14 AS w1_start,
+             d - (EXTRACT(ISODOW FROM d)::int - 1) - 8  AS w1_end,
+             d - (EXTRACT(ISODOW FROM d)::int - 1) - 7  AS w2_start,
+             d - (EXTRACT(ISODOW FROM d)::int - 1) - 1  AS w2_end,
+             d - (EXTRACT(ISODOW FROM d)::int - 1)      AS curr_start,
+             d - (EXTRACT(ISODOW FROM d)::int - 1) + 6  AS curr_end
+           FROM (
+             SELECT COALESCE($1::date, (NOW() AT TIME ZONE 'Asia/Kolkata')::date) AS d
+           ) x
+         )
          SELECT
-           d - (EXTRACT(ISODOW FROM d)::int - 1)     AS curr_start,
-           d - (EXTRACT(ISODOW FROM d)::int - 1) + 6 AS curr_end,
-           d - (EXTRACT(ISODOW FROM d)::int - 1) - 7 AS prev_start,
-           d - (EXTRACT(ISODOW FROM d)::int - 1) - 1 AS prev_end
-         FROM (
-           SELECT COALESCE($1::date, (NOW() AT TIME ZONE 'Asia/Kolkata')::date) AS d
-         ) x
-       ),
-       period_range AS (
+           TO_CHAR(w1_start,   'YYYY-MM-DD') AS "w1Start",
+           TO_CHAR(w1_end,     'YYYY-MM-DD') AS "w1End",
+           TO_CHAR(w2_start,   'YYYY-MM-DD') AS "w2Start",
+           TO_CHAR(w2_end,     'YYYY-MM-DD') AS "w2End",
+           TO_CHAR(curr_start, 'YYYY-MM-DD') AS "currStart",
+           TO_CHAR(curr_end,   'YYYY-MM-DD') AS "currEnd"
+         FROM week_range;`,
+        [weekStart]
+      );
+
+      const columnsQuery = pool.query(
+        `WITH week_range AS (
+           SELECT (
+             d - (EXTRACT(ISODOW FROM d)::int - 1)
+           )::date AS curr_start
+           FROM (
+             SELECT COALESCE($1::date, (NOW() AT TIME ZONE 'Asia/Kolkata')::date) AS d
+           ) x
+         )
          SELECT
-           COALESCE($2::date, curr_start)     AS p1_start,
-           COALESCE($3::date, curr_start + 2) AS p1_end,
-           COALESCE($4::date, curr_start + 3) AS p2_start,
-           COALESCE($5::date, curr_start + 5) AS p2_end
-         FROM week_range
-       )
-       SELECT
-         TO_CHAR(wr.prev_start, 'YYYY-MM-DD') AS "lastWeekStart",
-         TO_CHAR(wr.prev_end,   'YYYY-MM-DD') AS "lastWeekEnd",
-         TO_CHAR(wr.curr_start, 'YYYY-MM-DD') AS "currentWeekStart",
-         TO_CHAR(wr.curr_end,   'YYYY-MM-DD') AS "currentWeekEnd",
-         TO_CHAR(pr.p1_start,   'YYYY-MM-DD') AS "p1Start",
-         TO_CHAR(pr.p1_end,     'YYYY-MM-DD') AS "p1End",
-         TO_CHAR(pr.p2_start,   'YYYY-MM-DD') AS "p2Start",
-         TO_CHAR(pr.p2_end,     'YYYY-MM-DD') AS "p2End"
-       FROM week_range wr
-       CROSS JOIN period_range pr;`,
-        [weekStart, p1Start, p1End, p2Start, p2End]
+           entry.key,
+           MAX(COALESCE(entry.value->>'period_start', split_part(entry.key, '..', 1))) AS period_start,
+           MAX(COALESCE(entry.value->>'period_end',   split_part(entry.key, '..', 2))) AS period_end,
+           BOOL_AND(COALESCE((entry.value->>'is_visible')::boolean, true)) AS is_visible
+         FROM public.client_weekly_plans cwp
+         CROSS JOIN week_range wr
+         CROSS JOIN LATERAL jsonb_each(cwp.followup_notes) AS entry
+         WHERE cwp.week_start = wr.curr_start
+         GROUP BY entry.key
+         ORDER BY period_start ASC, period_end ASC;`,
+        [weekStart]
       );
 
       const clientsQuery = pool.query(
         `WITH week_range AS (
+           SELECT
+             d - (EXTRACT(ISODOW FROM d)::int - 1) - 14 AS w1_start,
+             d - (EXTRACT(ISODOW FROM d)::int - 1) - 8  AS w1_end,
+             d - (EXTRACT(ISODOW FROM d)::int - 1) - 7  AS w2_start,
+             d - (EXTRACT(ISODOW FROM d)::int - 1) - 1  AS w2_end,
+             d - (EXTRACT(ISODOW FROM d)::int - 1)      AS curr_start,
+             d - (EXTRACT(ISODOW FROM d)::int - 1) + 6  AS curr_end
+           FROM (
+             SELECT COALESCE($1::date, (NOW() AT TIME ZONE 'Asia/Kolkata')::date) AS d
+           ) x
+         ),
+         child_totals AS (
+           SELECT
+             NULLIF(dispatch_info->>'partial_dispatch_from', '')::int AS parent_id,
+             SUM(quantity_mt) AS child_qty
+           FROM sales_orders
+           WHERE dispatch_info->>'partial_dispatch' = 'true'
+           GROUP BY 1
+         ),
+         parent_orders AS (
+           SELECT
+             so.client_name,
+             (so.created_at AT TIME ZONE 'Asia/Kolkata')::date AS order_date,
+             so.quantity_mt + COALESCE(ct.child_qty, 0)        AS total_qty
+           FROM sales_orders so
+           LEFT JOIN child_totals ct ON ct.parent_id = so.id
+           WHERE COALESCE(so.dispatch_info->>'partial_dispatch', 'false') <> 'true'
+         ),
+         customer_aliases AS (
+           SELECT DISTINCT ON (alias_name)
+             customer_id,
+             alias_name
+           FROM (
+             SELECT id AS customer_id, LOWER(TRIM(company_name)) AS alias_name, 1 AS priority
+             FROM customers
+             WHERE COALESCE(is_deleted, false) = false
+               AND company_name IS NOT NULL
+             UNION ALL
+             SELECT id AS customer_id, LOWER(TRIM(child_name)) AS alias_name, 2 AS priority
+             FROM customers, LATERAL unnest(COALESCE(child_companies, ARRAY[]::text[])) AS child_name
+             WHERE COALESCE(is_deleted, false) = false
+               AND TRIM(child_name) <> ''
+           ) raw_aliases
+           ORDER BY alias_name, priority, customer_id
+         ),
+         sales_by_customer AS (
+           SELECT
+             ca.customer_id,
+             TO_CHAR(MAX(po.order_date), 'YYYY-MM-DD') AS last_order_date,
+             COALESCE(
+               SUM(po.total_qty) FILTER (
+                 WHERE po.order_date BETWEEN wr.w1_start AND wr.w1_end
+               ), 0
+             ) AS w1_actual_mt,
+             COALESCE(
+               SUM(po.total_qty) FILTER (
+                 WHERE po.order_date BETWEEN wr.w2_start AND wr.w2_end
+               ), 0
+             ) AS w2_actual_mt,
+             COALESCE(
+               SUM(po.total_qty) FILTER (
+                 WHERE po.order_date BETWEEN wr.curr_start AND wr.curr_end
+               ), 0
+             ) AS curr_actual_mt
+           FROM parent_orders po
+           CROSS JOIN week_range wr
+           INNER JOIN customer_aliases ca
+             ON ca.alias_name = LOWER(TRIM(po.client_name))
+           GROUP BY ca.customer_id
+         )
          SELECT
-           d - (EXTRACT(ISODOW FROM d)::int - 1)     AS curr_start,
-           d - (EXTRACT(ISODOW FROM d)::int - 1) + 6 AS curr_end,
-           d - (EXTRACT(ISODOW FROM d)::int - 1) - 7 AS prev_start,
-           d - (EXTRACT(ISODOW FROM d)::int - 1) - 1 AS prev_end
-         FROM (
-           SELECT COALESCE($1::date, (NOW() AT TIME ZONE 'Asia/Kolkata')::date) AS d
-         ) x
-       ),
-       period_keys AS (
-         SELECT
-           (COALESCE($2::date, curr_start)::text     || '..' || COALESCE($3::date, curr_start + 2)::text) AS p1_key,
-           (COALESCE($4::date, curr_start + 3)::text || '..' || COALESCE($5::date, curr_start + 5)::text) AS p2_key
-         FROM week_range
-       ),
-       child_totals AS (
-         SELECT
-           NULLIF(dispatch_info->>'partial_dispatch_from', '')::int AS parent_id,
-           SUM(quantity_mt) AS child_qty
-         FROM sales_orders
-         WHERE dispatch_info->>'partial_dispatch' = 'true'
-         GROUP BY 1
-       ),
-       parent_orders AS (
-         SELECT
-           so.client_name,
-           (so.created_at AT TIME ZONE 'Asia/Kolkata')::date AS order_date,
-           so.quantity_mt + COALESCE(ct.child_qty, 0)        AS total_qty
-         FROM sales_orders so
-         LEFT JOIN child_totals ct ON ct.parent_id = so.id
-         WHERE COALESCE(so.dispatch_info->>'partial_dispatch', 'false') <> 'true'
-       ),
-       customer_aliases AS (
-         SELECT DISTINCT ON (alias_name)
-           customer_id,
-           alias_name
-         FROM (
-           SELECT id AS customer_id, LOWER(TRIM(company_name)) AS alias_name, 1 AS priority
-           FROM customers
-           WHERE COALESCE(is_deleted, false) = false
-             AND company_name IS NOT NULL
-           UNION ALL
-           SELECT id AS customer_id, LOWER(TRIM(child_name)) AS alias_name, 2 AS priority
-           FROM customers, LATERAL unnest(COALESCE(child_companies, ARRAY[]::text[])) AS child_name
-           WHERE COALESCE(is_deleted, false) = false
-             AND TRIM(child_name) <> ''
-         ) raw_aliases
-         ORDER BY alias_name, priority, customer_id
-       ),
-       sales_by_customer AS (
-         SELECT
-           ca.customer_id,
-           TO_CHAR(MAX(po.order_date), 'YYYY-MM-DD') AS last_order_date,
-           COALESCE(
-             SUM(po.total_qty) FILTER (
-               WHERE po.order_date BETWEEN wr.prev_start AND wr.prev_end
-             ), 0
-           ) AS last_week_actual_mt,
-           COALESCE(
-             SUM(po.total_qty) FILTER (
-               WHERE po.order_date BETWEEN wr.curr_start AND wr.curr_end
-             ), 0
-           ) AS current_week_actual_mt
-         FROM parent_orders po
+           c.id AS customer_id,
+           UPPER(TRIM(c.category)) AS category,
+           c.company_name AS client_name,
+           c.crm,
+           c.sales_person,
+           sbc.last_order_date,
+           jsonb_build_object(
+             TO_CHAR(wr.w1_start, 'YYYY-MM-DD'), jsonb_build_object(
+               'plan_mt',   COALESCE(p_w1.planned_qty_mt, 0),
+               'actual_mt', COALESCE(sbc.w1_actual_mt, 0),
+               'has_plan',  (p_w1.id IS NOT NULL)
+             ),
+             TO_CHAR(wr.w2_start, 'YYYY-MM-DD'), jsonb_build_object(
+               'plan_mt',   COALESCE(p_w2.planned_qty_mt, 0),
+               'actual_mt', COALESCE(sbc.w2_actual_mt, 0),
+               'has_plan',  (p_w2.id IS NOT NULL)
+             ),
+             TO_CHAR(wr.curr_start, 'YYYY-MM-DD'), jsonb_build_object(
+               'plan_mt',   COALESCE(p_curr.planned_qty_mt, 0),
+               'actual_mt', COALESCE(sbc.curr_actual_mt, 0),
+               'has_plan',  (p_curr.id IS NOT NULL)
+             )
+           ) AS weekly_data,
+           COALESCE(p_curr.followup_notes, '{}'::jsonb) AS followup_notes,
+           p_curr.updated_at
+         FROM customers c
          CROSS JOIN week_range wr
-         INNER JOIN customer_aliases ca
-           ON ca.alias_name = LOWER(TRIM(po.client_name))
-         GROUP BY ca.customer_id
-       )
-       SELECT
-         c.id AS customer_id,
-         NULLIF(UPPER(TRIM(COALESCE(c.category, ''))), '') AS category,
-         c.company_name AS client_name,
-         c.crm,
-         c.sales_person,
-         sbc.last_order_date,
-         COALESCE(p_prev.planned_qty_mt, 0)  AS last_week_plan_mt,
-         (p_prev.id IS NOT NULL)             AS has_last_week_plan,
-         COALESCE(sbc.last_week_actual_mt, 0) AS last_week_actual_mt,
-         COALESCE(p_curr.planned_qty_mt, 0)  AS current_week_plan_mt,
-         (p_curr.id IS NOT NULL)             AS has_current_week_plan,
-         COALESCE(sbc.current_week_actual_mt, 0) AS current_week_actual_mt,
-         p_curr.followup_notes -> pk.p1_key AS period1_note,
-         p_curr.followup_notes -> pk.p2_key AS period2_note,
-         COALESCE(p_curr.followup_notes, '{}'::jsonb) AS followup_notes,
-         p_curr.updated_at
-       FROM customers c
-       CROSS JOIN week_range wr
-       CROSS JOIN period_keys pk
-       LEFT JOIN sales_by_customer sbc
-         ON sbc.customer_id = c.id
-       LEFT JOIN client_weekly_plans p_prev
-         ON p_prev.customer_id = c.id AND p_prev.week_start = wr.prev_start
-       LEFT JOIN client_weekly_plans p_curr
-         ON p_curr.customer_id = c.id AND p_curr.week_start = wr.curr_start
-       WHERE COALESCE(c.is_deleted, false) = false
-         AND ($6::text IS NULL OR UPPER(TRIM(COALESCE(c.category, ''))) = $6::text)
-       ORDER BY
-         CASE UPPER(TRIM(COALESCE(c.category, '')))
-           WHEN 'A+'      THEN 1
-           WHEN 'A'       THEN 2
-           WHEN 'B'       THEN 3
-           WHEN 'C'       THEN 4
-           WHEN 'REVIVAL' THEN 5
-           ELSE 6
-         END,
-         c.id ASC;`,
-        [weekStart, p1Start, p1End, p2Start, p2End, category]
+         LEFT JOIN sales_by_customer sbc
+           ON sbc.customer_id = c.id
+         LEFT JOIN client_weekly_plans p_w1
+           ON p_w1.customer_id = c.id AND p_w1.week_start = wr.w1_start
+         LEFT JOIN client_weekly_plans p_w2
+           ON p_w2.customer_id = c.id AND p_w2.week_start = wr.w2_start
+         LEFT JOIN client_weekly_plans p_curr
+           ON p_curr.customer_id = c.id AND p_curr.week_start = wr.curr_start
+         WHERE COALESCE(c.is_deleted, false) = false
+           AND UPPER(TRIM(COALESCE(c.category, ''))) IN ('A+', 'A', 'B', 'C', 'REVIVAL')
+           AND ($2::text IS NULL OR UPPER(TRIM(c.category)) = $2::text)
+         ORDER BY
+           CASE UPPER(TRIM(c.category))
+             WHEN 'A+'      THEN 1
+             WHEN 'A'       THEN 2
+             WHEN 'B'       THEN 3
+             WHEN 'C'       THEN 4
+             WHEN 'REVIVAL' THEN 5
+             ELSE 6
+           END,
+           c.id ASC;`,
+        [weekStart, category]
       );
 
-      const unmatchedQuery = pool.query(
-        `WITH week_range AS (
-         SELECT
-           d - (EXTRACT(ISODOW FROM d)::int - 1)     AS curr_start,
-           d - (EXTRACT(ISODOW FROM d)::int - 1) + 6 AS curr_end,
-           d - (EXTRACT(ISODOW FROM d)::int - 1) - 7 AS prev_start,
-           d - (EXTRACT(ISODOW FROM d)::int - 1) - 1 AS prev_end
-         FROM (
-           SELECT COALESCE($1::date, (NOW() AT TIME ZONE 'Asia/Kolkata')::date) AS d
-         ) x
-       ),
-       child_totals AS (
-         SELECT
-           NULLIF(dispatch_info->>'partial_dispatch_from', '')::int AS parent_id,
-           SUM(quantity_mt) AS child_qty
-         FROM sales_orders
-         WHERE dispatch_info->>'partial_dispatch' = 'true'
-         GROUP BY 1
-       ),
-       parent_orders AS (
-         SELECT
-           so.client_name,
-           (so.created_at AT TIME ZONE 'Asia/Kolkata')::date AS order_date,
-           so.quantity_mt + COALESCE(ct.child_qty, 0)        AS total_qty
-         FROM sales_orders so
-         LEFT JOIN child_totals ct ON ct.parent_id = so.id
-         WHERE COALESCE(so.dispatch_info->>'partial_dispatch', 'false') <> 'true'
-       ),
-       customer_aliases AS (
-         SELECT LOWER(TRIM(company_name)) AS alias_name
-         FROM customers
-         WHERE COALESCE(is_deleted, false) = false
-           AND company_name IS NOT NULL
-         UNION
-         SELECT LOWER(TRIM(child_name)) AS alias_name
-         FROM customers, LATERAL unnest(COALESCE(child_companies, ARRAY[]::text[])) AS child_name
-         WHERE COALESCE(is_deleted, false) = false
-           AND TRIM(child_name) <> ''
-       )
-       SELECT
-         po.client_name,
-         TO_CHAR(MAX(po.order_date), 'YYYY-MM-DD') AS last_order_date,
-         COALESCE(
-           SUM(po.total_qty) FILTER (
-             WHERE po.order_date BETWEEN wr.prev_start AND wr.prev_end
-           ), 0
-         ) AS last_week_actual_mt,
-         COALESCE(
-           SUM(po.total_qty) FILTER (
-             WHERE po.order_date BETWEEN wr.curr_start AND wr.curr_end
-           ), 0
-         ) AS current_week_actual_mt
-       FROM parent_orders po
-       CROSS JOIN week_range wr
-       LEFT JOIN customer_aliases ca
-         ON ca.alias_name = LOWER(TRIM(po.client_name))
-       WHERE ca.alias_name IS NULL
-       GROUP BY po.client_name
-       ORDER BY current_week_actual_mt DESC, MAX(po.order_date) DESC;`,
-        [weekStart]
-      );
-
-      const [metaRes, clientsRes, unmatchedRes] = await Promise.all([
+      const [metaRes, columnsRes, clientsRes] = await Promise.all([
         metaQuery,
+        columnsQuery,
         clientsQuery,
-        unmatchedQuery,
       ]);
 
       const m = metaRes.rows[0];
       return {
         meta: {
-          lastWeekStart: m.lastWeekStart,
-          lastWeekEnd: m.lastWeekEnd,
-          currentWeekStart: m.currentWeekStart,
-          currentWeekEnd: m.currentWeekEnd,
-          period1: {
-            start: m.p1Start,
-            end: m.p1End,
-            key: `${m.p1Start}..${m.p1End}`,
-          },
-          period2: {
-            start: m.p2Start,
-            end: m.p2End,
-            key: `${m.p2Start}..${m.p2End}`,
-          },
+          weeks: [
+            { weekStart: m.w1Start, weekEnd: m.w1End, isCurrent: false },
+            { weekStart: m.w2Start, weekEnd: m.w2End, isCurrent: false },
+            { weekStart: m.currStart, weekEnd: m.currEnd, isCurrent: true },
+          ],
+          lastWeekStart: m.w2Start,
+          lastWeekEnd: m.w2End,
+          currentWeekStart: m.currStart,
+          currentWeekEnd: m.currEnd,
+          followupColumns: columnsRes.rows,
         },
         clients: clientsRes.rows,
-        unmatchedSales: unmatchedRes.rows,
       };
     } catch (error) {
       console.error("Error loading client weekly dashboard:", error);
@@ -10417,11 +10376,26 @@ class O2dService {
 
       if (note) {
         noteKey = `${note.period_start}..${note.period_end}`;
+
+        const visRes = await pool.query(
+          `SELECT COALESCE(
+             BOOL_AND(COALESCE((cwp.followup_notes -> $2 ->> 'is_visible')::boolean, true)),
+             true
+           ) AS is_visible
+           FROM public.client_weekly_plans cwp
+           WHERE cwp.week_start = ($1::date - (EXTRACT(ISODOW FROM $1::date)::int - 1))::date
+             AND cwp.followup_notes ? $2;`,
+          [weekStart, noteKey]
+        );
+
+        const currentVisible = visRes.rows[0]?.is_visible ?? true;
+
         notePayload = JSON.stringify({
           period_start: note.period_start,
           period_end: note.period_end,
           strategy: note.strategy,
           comments: note.comments,
+          is_visible: currentVisible,
           updated_by: userId,
           updated_at: new Date().toISOString(),
         });
@@ -10429,39 +10403,39 @@ class O2dService {
 
       const { rows } = await pool.query(
         `WITH normalized AS (
-         SELECT ($2::date - (EXTRACT(ISODOW FROM $2::date)::int - 1))::date AS monday_date
-       )
-       INSERT INTO public.client_weekly_plans (
-         customer_id,
-         week_start,
-         planned_qty_mt,
-         followup_notes,
-         created_by,
-         updated_by
-       )
-       SELECT
-         $1::int,
-         n.monday_date,
-         COALESCE($3::numeric, 0),
-         CASE
-           WHEN $4::text IS NOT NULL AND $5::jsonb IS NOT NULL
-             THEN jsonb_build_object($4::text, $5::jsonb)
-           ELSE '{}'::jsonb
-         END,
-         $6::int,
-         $6::int
-       FROM normalized n
-       ON CONFLICT (customer_id, week_start)
-       DO UPDATE SET
-         planned_qty_mt = COALESCE($3::numeric, public.client_weekly_plans.planned_qty_mt),
-         followup_notes = CASE
-           WHEN $4::text IS NOT NULL AND $5::jsonb IS NOT NULL
-             THEN public.client_weekly_plans.followup_notes || jsonb_build_object($4::text, $5::jsonb)
-           ELSE public.client_weekly_plans.followup_notes
-         END,
-         updated_by = $6::int,
-         updated_at = NOW()
-       RETURNING *;`,
+           SELECT ($2::date - (EXTRACT(ISODOW FROM $2::date)::int - 1))::date AS monday_date
+         )
+         INSERT INTO public.client_weekly_plans (
+           customer_id,
+           week_start,
+           planned_qty_mt,
+           followup_notes,
+           created_by,
+           updated_by
+         )
+         SELECT
+           $1::int,
+           n.monday_date,
+           COALESCE($3::numeric, 0),
+           CASE
+             WHEN $4::text IS NOT NULL AND $5::jsonb IS NOT NULL
+               THEN jsonb_build_object($4::text, $5::jsonb)
+             ELSE '{}'::jsonb
+           END,
+           $6::int,
+           $6::int
+         FROM normalized n
+         ON CONFLICT (customer_id, week_start)
+         DO UPDATE SET
+           planned_qty_mt = COALESCE($3::numeric, public.client_weekly_plans.planned_qty_mt),
+           followup_notes = CASE
+             WHEN $4::text IS NOT NULL AND $5::jsonb IS NOT NULL
+               THEN public.client_weekly_plans.followup_notes || jsonb_build_object($4::text, $5::jsonb)
+             ELSE public.client_weekly_plans.followup_notes
+           END,
+           updated_by = $6::int,
+           updated_at = NOW()
+         RETURNING *;`,
         [customerId, weekStart, plannedQtyMt, noteKey, notePayload, userId]
       );
 
@@ -10469,6 +10443,104 @@ class O2dService {
     } catch (error) {
       console.error("Error upserting client weekly plan:", error);
       throw error;
+    }
+  }
+
+  async upsertWeeklyFollowupColumn({ weekStart, periodStart, periodEnd, isVisible, userId }) {
+    const client = await pool.connect();
+    try {
+      await client.query("BEGIN");
+
+      const mondayRes = await client.query(
+        `SELECT TO_CHAR(($1::date - (EXTRACT(ISODOW FROM $1::date)::int - 1))::date, 'YYYY-MM-DD') AS monday_date;`,
+        [weekStart]
+      );
+      const mondayDate = mondayRes.rows[0].monday_date;
+      const key = `${periodStart}..${periodEnd}`;
+
+      const updateRes = await client.query(
+        `UPDATE public.client_weekly_plans
+         SET
+           followup_notes = jsonb_set(
+             followup_notes,
+             ARRAY[$2::text, 'is_visible'],
+             to_jsonb($3::boolean),
+             true
+           ),
+           updated_by = $4::int,
+           updated_at = NOW()
+         WHERE week_start = $1::date
+           AND followup_notes ? $2::text
+         RETURNING id;`,
+        [mondayDate, key, isVisible, userId]
+      );
+
+      if (updateRes.rowCount === 0) {
+        const firstCustRes = await client.query(
+          `SELECT id
+           FROM public.customers
+           WHERE COALESCE(is_deleted, false) = false
+             AND UPPER(TRIM(COALESCE(category, ''))) IN ('A+', 'A', 'B', 'C', 'REVIVAL')
+           ORDER BY
+             CASE UPPER(TRIM(category))
+               WHEN 'A+'      THEN 1
+               WHEN 'A'       THEN 2
+               WHEN 'B'       THEN 3
+               WHEN 'C'       THEN 4
+               WHEN 'REVIVAL' THEN 5
+               ELSE 6
+             END,
+             id ASC
+           LIMIT 1;`
+        );
+
+        if (firstCustRes.rowCount > 0) {
+          const anchorCustomerId = firstCustRes.rows[0].id;
+          const initialEntry = JSON.stringify({
+            period_start: periodStart,
+            period_end: periodEnd,
+            strategy: "",
+            comments: "",
+            is_visible: isVisible,
+            updated_by: userId,
+            updated_at: new Date().toISOString(),
+          });
+
+          await client.query(
+            `INSERT INTO public.client_weekly_plans (
+               customer_id,
+               week_start,
+               planned_qty_mt,
+               followup_notes,
+               created_by,
+               updated_by
+             )
+             VALUES ($1::int, $2::date, 0, jsonb_build_object($3::text, $4::jsonb), $5::int, $5::int)
+             ON CONFLICT (customer_id, week_start)
+             DO UPDATE SET
+               followup_notes = public.client_weekly_plans.followup_notes || jsonb_build_object($3::text, $4::jsonb),
+               updated_by = $5::int,
+               updated_at = NOW();`,
+            [anchorCustomerId, mondayDate, key, initialEntry, userId]
+          );
+        }
+      }
+
+      await client.query("COMMIT");
+
+      return {
+        week_start: mondayDate,
+        period_start: periodStart,
+        period_end: periodEnd,
+        key,
+        is_visible: isVisible,
+      };
+    } catch (error) {
+      await client.query("ROLLBACK");
+      console.error("Error updating weekly followup column visibility:", error);
+      throw error;
+    } finally {
+      client.release();
     }
   }
 
@@ -10496,6 +10568,7 @@ class O2dService {
               period_end: n.period_end,
               strategy: String(n.strategy ?? ""),
               comments: String(n.comments ?? ""),
+              is_visible: typeof n.is_visible === "boolean" ? n.is_visible : true,
               updated_by: userId,
               updated_at: nowIso,
             };
@@ -10505,35 +10578,35 @@ class O2dService {
 
         const { rows } = await client.query(
           `WITH normalized AS (
-           SELECT ($2::date - (EXTRACT(ISODOW FROM $2::date)::int - 1))::date AS monday_date
-         )
-         INSERT INTO public.client_weekly_plans (
-           customer_id,
-           week_start,
-           planned_qty_mt,
-           followup_notes,
-           created_by,
-           updated_by
-         )
-         SELECT
-           $1::int,
-           n.monday_date,
-           COALESCE($3::numeric, 0),
-           COALESCE($4::jsonb, '{}'::jsonb),
-           $5::int,
-           $5::int
-         FROM normalized n
-         ON CONFLICT (customer_id, week_start)
-         DO UPDATE SET
-           planned_qty_mt = COALESCE($3::numeric, public.client_weekly_plans.planned_qty_mt),
-           followup_notes = CASE
-             WHEN $4::jsonb IS NOT NULL
-               THEN public.client_weekly_plans.followup_notes || $4::jsonb
-             ELSE public.client_weekly_plans.followup_notes
-           END,
-           updated_by = $5::int,
-           updated_at = NOW()
-         RETURNING *;`,
+             SELECT ($2::date - (EXTRACT(ISODOW FROM $2::date)::int - 1))::date AS monday_date
+           )
+           INSERT INTO public.client_weekly_plans (
+             customer_id,
+             week_start,
+             planned_qty_mt,
+             followup_notes,
+             created_by,
+             updated_by
+           )
+           SELECT
+             $1::int,
+             n.monday_date,
+             COALESCE($3::numeric, 0),
+             COALESCE($4::jsonb, '{}'::jsonb),
+             $5::int,
+             $5::int
+           FROM normalized n
+           ON CONFLICT (customer_id, week_start)
+           DO UPDATE SET
+             planned_qty_mt = COALESCE($3::numeric, public.client_weekly_plans.planned_qty_mt),
+             followup_notes = CASE
+               WHEN $4::jsonb IS NOT NULL
+                 THEN public.client_weekly_plans.followup_notes || $4::jsonb
+               ELSE public.client_weekly_plans.followup_notes
+             END,
+             updated_by = $5::int,
+             updated_at = NOW()
+           RETURNING *;`,
           [customerId, item.week_start, plannedQtyMt, mergedNotesJson, userId]
         );
 
@@ -10551,27 +10624,92 @@ class O2dService {
     }
   }
 
+  async getWeeklyFollowupHistory({ weekStart = null }) {
+    try {
+      const { rows } = await pool.query(
+        `SELECT
+           TO_CHAR(cwp.week_start, 'YYYY-MM-DD') AS week_start,
+           entry.key AS period_key,
+           COALESCE(entry.value->>'period_start', split_part(entry.key, '..', 1)) AS period_start,
+           COALESCE(entry.value->>'period_end',   split_part(entry.key, '..', 2)) AS period_end,
+           BOOL_AND(COALESCE((entry.value->>'is_visible')::boolean, true)) AS is_visible,
+           COALESCE(
+             jsonb_agg(
+               jsonb_build_object(
+                 'customer_id', c.id,
+                 'client_name', c.company_name,
+                 'category',    UPPER(TRIM(c.category)),
+                 'strategy',    COALESCE(entry.value->>'strategy', ''),
+                 'comments',    COALESCE(entry.value->>'comments', ''),
+                 'updated_at',  entry.value->>'updated_at'
+               )
+               ORDER BY
+                 CASE UPPER(TRIM(c.category))
+                   WHEN 'A+'      THEN 1
+                   WHEN 'A'       THEN 2
+                   WHEN 'B'       THEN 3
+                   WHEN 'C'       THEN 4
+                   WHEN 'REVIVAL' THEN 5
+                   ELSE 6
+                 END,
+                 c.id ASC
+             ) FILTER (
+               WHERE COALESCE(TRIM(entry.value->>'strategy'), '') <> ''
+                  OR COALESCE(TRIM(entry.value->>'comments'), '') <> ''
+             ),
+             '[]'::jsonb
+           ) AS entries
+         FROM public.client_weekly_plans cwp
+         INNER JOIN public.customers c
+           ON c.id = cwp.customer_id
+         CROSS JOIN LATERAL jsonb_each(cwp.followup_notes) AS entry
+         WHERE COALESCE(c.is_deleted, false) = false
+           AND UPPER(TRIM(COALESCE(c.category, ''))) IN ('A+', 'A', 'B', 'C', 'REVIVAL')
+           AND (
+             $1::date IS NULL
+             OR cwp.week_start = ($1::date - (EXTRACT(ISODOW FROM $1::date)::int - 1))::date
+           )
+         GROUP BY
+           cwp.week_start,
+           entry.key,
+           COALESCE(entry.value->>'period_start', split_part(entry.key, '..', 1)),
+           COALESCE(entry.value->>'period_end',   split_part(entry.key, '..', 2))
+         ORDER BY
+           cwp.week_start DESC,
+           period_start DESC,
+           period_end DESC;`,
+        [weekStart]
+      );
+
+      return rows;
+    } catch (error) {
+      console.error("Error loading weekly followup history:", error);
+      throw error;
+    }
+  }
+
   async getClientFollowupHistory({ customerId }) {
     try {
       const { rows } = await pool.query(
         `SELECT
-         cwp.customer_id,
-         TO_CHAR(cwp.week_start, 'YYYY-MM-DD') AS week_start,
-         cwp.planned_qty_mt,
-         entry.key AS period_key,
-         entry.value->>'period_start' AS period_start,
-         entry.value->>'period_end'   AS period_end,
-         COALESCE(entry.value->>'strategy', '') AS strategy,
-         COALESCE(entry.value->>'comments', '') AS comments,
-         entry.value->>'updated_at'   AS updated_at,
-         (entry.value->>'updated_by')::int AS updated_by
-       FROM public.client_weekly_plans cwp
-       CROSS JOIN LATERAL jsonb_each(cwp.followup_notes) AS entry
-       WHERE cwp.customer_id = $1
-       ORDER BY
-         (entry.value->>'period_start')::date DESC,
-         (entry.value->>'period_end')::date DESC,
-         cwp.week_start DESC;`,
+           cwp.customer_id,
+           TO_CHAR(cwp.week_start, 'YYYY-MM-DD') AS week_start,
+           cwp.planned_qty_mt,
+           entry.key AS period_key,
+           entry.value->>'period_start' AS period_start,
+           entry.value->>'period_end'   AS period_end,
+           COALESCE(entry.value->>'strategy', '') AS strategy,
+           COALESCE(entry.value->>'comments', '') AS comments,
+           COALESCE((entry.value->>'is_visible')::boolean, true) AS is_visible,
+           entry.value->>'updated_at'   AS updated_at,
+           (entry.value->>'updated_by')::int AS updated_by
+         FROM public.client_weekly_plans cwp
+         CROSS JOIN LATERAL jsonb_each(cwp.followup_notes) AS entry
+         WHERE cwp.customer_id = $1
+         ORDER BY
+           (entry.value->>'period_start')::date DESC,
+           (entry.value->>'period_end')::date DESC,
+           cwp.week_start DESC;`,
         [customerId]
       );
 
@@ -10586,11 +10724,11 @@ class O2dService {
     try {
       const { rows } = await pool.query(
         `UPDATE public.customers
-       SET category = $2,
-           updated_at = NOW()
-       WHERE id = $1
-         AND COALESCE(is_deleted, false) = false
-       RETURNING id, company_name, category;`,
+         SET category = $2,
+             updated_at = NOW()
+         WHERE id = $1
+           AND COALESCE(is_deleted, false) = false
+         RETURNING id, company_name, category;`,
         [customerId, category]
       );
 
