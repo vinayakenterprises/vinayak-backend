@@ -5,6 +5,11 @@ import uploadFileToS3 from "../utils/helpers/uploadSOToS3.js";
 import uploadPdfToS3 from "../utils/helpers/uploadSOToS3.js";
 import errorLogsService from "../services/errorLogs.service.js";
 
+const DATE_REGEX = /^\d{4}-\d{2}-\d{2}$/;
+const ALLOWED_CATEGORIES = new Set(["A+", "A", "B", "C", "REVIVAL"]);
+
+const isValidDateString = (val) => typeof val === "string" && DATE_REGEX.test(val);
+
 class O2dController {
   createSaleOrder = async (req, res, next) => {
     try {
@@ -2774,6 +2779,298 @@ class O2dController {
       return res.status(200).json({
         status: "success",
         message: "Total Dispatch plan retrieved successfully",
+        data,
+      });
+    } catch (error) {
+      next(error);
+    }
+  };
+
+  // 1. GET /api/v1/o2d/get-client-weekly-dashboard
+  // Query: ?weekStart=2026-11-23&p1Start=2026-11-23&p1End=2026-11-25&p2Start=2026-11-26&p2End=2026-11-28&category=A+
+  getClientWeeklyDashboard = async (req, res, next) => {
+    try {
+      const { weekStart, p1Start, p1End, p2Start, p2End, category } = req.query;
+
+      if (weekStart && !isValidDateString(weekStart)) {
+        return res.status(400).json({
+          status: "error",
+          message: "weekStart must be in YYYY-MM-DD format",
+        });
+      }
+
+      if ((p1Start && !p1End) || (!p1Start && p1End)) {
+        return res.status(400).json({
+          status: "error",
+          message: "Both p1Start and p1End are required when filtering period 1",
+        });
+      }
+
+      if ((p2Start && !p2End) || (!p2Start && p2End)) {
+        return res.status(400).json({
+          status: "error",
+          message: "Both p2Start and p2End are required when filtering period 2",
+        });
+      }
+
+      for (const [label, val] of [
+        ["p1Start", p1Start],
+        ["p1End", p1End],
+        ["p2Start", p2Start],
+        ["p2End", p2End],
+      ]) {
+        if (val && !isValidDateString(val)) {
+          return res.status(400).json({
+            status: "error",
+            message: `${label} must be in YYYY-MM-DD format`,
+          });
+        }
+      }
+
+      if (p1Start && p1End && p1Start > p1End) {
+        return res.status(400).json({
+          status: "error",
+          message: "p1Start cannot be after p1End",
+        });
+      }
+
+      if (p2Start && p2End && p2Start > p2End) {
+        return res.status(400).json({
+          status: "error",
+          message: "p2Start cannot be after p2End",
+        });
+      }
+
+      const data = await o2dService.getClientWeeklyDashboard({
+        weekStart: weekStart || null,
+        p1Start: p1Start || null,
+        p1End: p1End || null,
+        p2Start: p2Start || null,
+        p2End: p2End || null,
+        category: category ? String(category).trim().toUpperCase() : null,
+      });
+
+      return res.status(200).json({
+        status: "success",
+        message: "Client weekly dashboard retrieved successfully",
+        data,
+      });
+    } catch (error) {
+      next(error);
+    }
+  };
+
+  // 2. PUT /api/v1/o2d/upsert-client-weekly-plan
+  // Body: { customer_id, week_start, planned_qty_mt?, note?: { period_start, period_end, strategy?, comments? } }
+  upsertClientWeeklyPlan = async (req, res, next) => {
+    try {
+      const { customer_id, week_start, planned_qty_mt, note } = req.body;
+      const userId = req.user?.id || null;
+
+      const customerId = Number(customer_id);
+      if (!Number.isInteger(customerId) || customerId <= 0) {
+        return res.status(400).json({
+          status: "error",
+          message: "customer_id must be a positive integer",
+        });
+      }
+
+      if (!isValidDateString(week_start)) {
+        return res.status(400).json({
+          status: "error",
+          message: "week_start is required in YYYY-MM-DD format",
+        });
+      }
+
+      const hasPlanQty = planned_qty_mt !== undefined && planned_qty_mt !== null;
+      if (hasPlanQty) {
+        const qty = Number(planned_qty_mt);
+        if (Number.isNaN(qty) || qty < 0) {
+          return res.status(400).json({
+            status: "error",
+            message: "planned_qty_mt must be a non-negative number",
+          });
+        }
+      }
+
+      let normalizedNote = null;
+      if (note !== undefined && note !== null) {
+        const { period_start, period_end, strategy = "", comments = "" } = note;
+
+        if (!isValidDateString(period_start) || !isValidDateString(period_end)) {
+          return res.status(400).json({
+            status: "error",
+            message: "note.period_start and note.period_end must be in YYYY-MM-DD format",
+          });
+        }
+
+        if (period_start > period_end) {
+          return res.status(400).json({
+            status: "error",
+            message: "note.period_start cannot be after note.period_end",
+          });
+        }
+
+        normalizedNote = {
+          period_start,
+          period_end,
+          strategy: String(strategy ?? ""),
+          comments: String(comments ?? ""),
+        };
+      }
+
+      if (!hasPlanQty && !normalizedNote) {
+        return res.status(400).json({
+          status: "error",
+          message: "Provide planned_qty_mt, note, or both",
+        });
+      }
+
+      const data = await o2dService.upsertClientWeeklyPlan({
+        customerId,
+        weekStart: week_start,
+        plannedQtyMt: hasPlanQty ? Number(planned_qty_mt) : null,
+        note: normalizedNote,
+        userId,
+      });
+
+      return res.status(200).json({
+        status: "success",
+        message: "Client weekly plan saved successfully",
+        data,
+      });
+    } catch (error) {
+      next(error);
+    }
+  };
+
+  // 3. PUT /api/v1/o2d/bulk-upsert-client-weekly-plans
+  // Body: { items: [{ customer_id, week_start, planned_qty_mt?, notes?: [{ period_start, period_end, strategy, comments }] }] }
+  bulkUpsertClientWeeklyPlans = async (req, res, next) => {
+    try {
+      const { items } = req.body;
+      const userId = req.user?.id || null;
+
+      if (!Array.isArray(items) || items.length === 0) {
+        return res.status(400).json({
+          status: "error",
+          message: "items must be a non-empty array",
+        });
+      }
+
+      for (let i = 0; i < items.length; i += 1) {
+        const item = items[i];
+        if (!Number.isInteger(Number(item.customer_id)) || Number(item.customer_id) <= 0) {
+          return res.status(400).json({
+            status: "error",
+            message: `items[${i}].customer_id must be a positive integer`,
+          });
+        }
+        if (!isValidDateString(item.week_start)) {
+          return res.status(400).json({
+            status: "error",
+            message: `items[${i}].week_start must be in YYYY-MM-DD format`,
+          });
+        }
+        if (item.planned_qty_mt !== undefined && item.planned_qty_mt !== null) {
+          const qty = Number(item.planned_qty_mt);
+          if (Number.isNaN(qty) || qty < 0) {
+            return res.status(400).json({
+              status: "error",
+              message: `items[${i}].planned_qty_mt must be a non-negative number`,
+            });
+          }
+        }
+        if (Array.isArray(item.notes)) {
+          for (const n of item.notes) {
+            if (
+              !isValidDateString(n.period_start) ||
+              !isValidDateString(n.period_end) ||
+              n.period_start > n.period_end
+            ) {
+              return res.status(400).json({
+                status: "error",
+                message: `items[${i}].notes contains an invalid period_start/period_end range`,
+              });
+            }
+          }
+        }
+      }
+
+      const data = await o2dService.bulkUpsertClientWeeklyPlans({ items, userId });
+
+      return res.status(200).json({
+        status: "success",
+        message: "Client weekly plans bulk saved successfully",
+        data,
+      });
+    } catch (error) {
+      next(error);
+    }
+  };
+
+  // 4. GET /api/v1/o2d/get-client-followup-history/:customerId
+  getClientFollowupHistory = async (req, res, next) => {
+    try {
+      const customerId = Number(req.params.customerId);
+      if (!Number.isInteger(customerId) || customerId <= 0) {
+        return res.status(400).json({
+          status: "error",
+          message: "customerId must be a positive integer",
+        });
+      }
+
+      const data = await o2dService.getClientFollowupHistory({ customerId });
+
+      return res.status(200).json({
+        status: "success",
+        message: "Client follow-up history retrieved successfully",
+        data,
+      });
+    } catch (error) {
+      next(error);
+    }
+  };
+
+  // 5. PATCH /api/v1/o2d/update-customer-category/:customerId
+  updateCustomerCategory = async (req, res, next) => {
+    try {
+      const customerId = Number(req.params.customerId);
+      if (!Number.isInteger(customerId) || customerId <= 0) {
+        return res.status(400).json({
+          status: "error",
+          message: "customerId must be a positive integer",
+        });
+      }
+
+      const rawCategory = req.body?.category;
+      const normalizedCategory =
+        rawCategory === null || rawCategory === ""
+          ? null
+          : String(rawCategory).trim().toUpperCase();
+
+      if (normalizedCategory !== null && !ALLOWED_CATEGORIES.has(normalizedCategory)) {
+        return res.status(400).json({
+          status: "error",
+          message: "category must be one of A+, A, B, C, REVIVAL, or null",
+        });
+      }
+
+      const data = await o2dService.updateCustomerCategory({
+        customerId,
+        category: normalizedCategory,
+      });
+
+      if (!data) {
+        return res.status(404).json({
+          status: "error",
+          message: "Customer not found",
+        });
+      }
+
+      return res.status(200).json({
+        status: "success",
+        message: "Customer category updated successfully",
         data,
       });
     } catch (error) {
