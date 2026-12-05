@@ -2509,7 +2509,7 @@ class O2dService {
       const { actual_dispatch_date, invoices, invoice_completed_at } = dispatchData;
 
       // 1. Fetch current invoice_and_dispatch from the database
-      const fetchQuery = `SELECT invoice_and_dispatch, client_name FROM public.sales_orders WHERE id = $1`;
+      const fetchQuery = `SELECT invoice_and_dispatch, client_name, dispatch_type FROM public.sales_orders WHERE id = $1`;
       const { rows } = await pool.query(fetchQuery, [orderId]);
 
       if (rows.length === 0) {
@@ -2576,24 +2576,26 @@ class O2dService {
         const invoiceNo = invoices[0].invoice || null;
         const invoiceUrl = invoices[0].invoice_url || null;
 
-        const insertQuery = `INSERT INTO public.overdue_summary_report (
-            sale_order_id, 
-            invoice_date, 
-            invoice_no, 
-            client_name,
-            balance,
-            invoice_url
-        ) 
-        VALUES (
-            $1,                   
-            $2,            
-            $3, 
-            $4, 
-            0,
-            $5
-        )`;
+        if (String(rows[0].dispatch_type || "").trim().toLowerCase() !== "advance") {
+          const insertQuery = `INSERT INTO public.overdue_summary_report (
+              sale_order_id, 
+              invoice_date, 
+              invoice_no, 
+              client_name,
+              balance,
+              invoice_url
+          ) 
+          VALUES (
+              $1,                   
+              $2,            
+              $3, 
+              $4, 
+              0,
+              $5
+          )`;
 
-        await pool.query(insertQuery, [orderId, invoiceDate, invoiceNo, clientName, invoiceUrl]);
+          await pool.query(insertQuery, [orderId, invoiceDate, invoiceNo, clientName, invoiceUrl]);
+        }
 
         currentDispatchInfo.invoices = [...currentDispatchInfo.invoices, ...invoices];
       }
@@ -5513,6 +5515,7 @@ class O2dService {
           ON osr.sale_order_id = so.id
       WHERE osr.is_deleted = false
           AND osr.is_collected = false
+          AND LOWER(BTRIM(COALESCE(so.dispatch_type, ''))) <> 'advance'
           AND (
               ci.sale_order_id IS NULL
               OR ci.complaint_status = 'Closed'
@@ -7790,7 +7793,7 @@ class O2dService {
         // If quality confirmation is true, push data to overdue_summary_report
         if (true) {
           // 1. Fetch the necessary invoice and client data from sales_orders
-          const fetchOrderQuery = `SELECT client_name, invoice_and_dispatch FROM public.sales_orders WHERE id = $1`;
+          const fetchOrderQuery = `SELECT client_name, invoice_and_dispatch, dispatch_type FROM public.sales_orders WHERE id = $1`;
           const fetchResult = await pool.query(fetchOrderQuery, [id]);
 
           if (fetchResult.rows.length > 0) {
@@ -7802,7 +7805,14 @@ class O2dService {
             const actualDispatchDate = invoiceAndDispatch.actual_dispatch_date || null;
 
             // Ensure an invoice actually exists before trying to insert
-            if (invoices.length > 0) {
+            const isAdvanceDispatch =
+              String(orderData.dispatch_type || "").trim().toLowerCase() === "advance";
+
+            if (isAdvanceDispatch) {
+              console.log(
+                `Skipping overdue summary insertion for Advance order ${id}.`
+              );
+            } else if (invoices.length > 0) {
               const invoiceDate = invoices[0].dispatch_timestamp || null;
               const invoiceNo = invoices[0].invoice || null;
               const invoiceUrl = invoices[0].invoice_url || null;

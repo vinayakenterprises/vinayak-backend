@@ -104,6 +104,32 @@ class PurchaseController {
     }
   };
 
+  receiveMaterialReceiptsFromTally = async (req, res, next) => {
+    try {
+      // console.log("Material receipts received from Tally:", JSON.stringify(req.body, null, 2));
+
+      const { purchaseVouchers } = req.body || {};
+      if (!Array.isArray(purchaseVouchers) || purchaseVouchers.length !== 1) {
+        return res.status(HTTP_STATUS.BAD_REQUEST).json({
+          status: "error",
+          message: "purchaseVouchers must contain exactly one voucher.",
+        });
+      }
+
+      const savedReceipt = await purchaseService.receiveMaterialReceiptsFromTally(
+        purchaseVouchers[0]
+      );
+
+      return res.status(HTTP_STATUS.OK).json({
+        status: "success",
+        message: "Material receipt data saved successfully.",
+        data: savedReceipt,
+      });
+    } catch (err) {
+      next(err);
+    }
+  };
+
   getCompletePOCreationFromTallyData = async (req, res, next) => {
     try {
       const page = parseInt(req.body.page || req.query.page, 10) || 1;
