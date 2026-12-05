@@ -6,6 +6,7 @@ import {
   sendNotificationToPurchaseExecutive,
 } from "../utils/helpers/helper-functions.js";
 import uploadFileToS3 from "../utils/helpers/uploadSOToS3.js";
+import { BadRequestError } from "../errors/customErrors.js";
 
 class PurchaseService {
   // Fetch vendors list (id and vendor_name)
@@ -388,6 +389,91 @@ class PurchaseService {
     } catch (err) {
       await client.query("ROLLBACK");
       console.error("Error in completing PO creation from Tally:", err.message);
+      throw err;
+    } finally {
+      client.release();
+    }
+  };
+
+  receiveMaterialReceiptsFromTally = async (voucher) => {
+    const client = await pool.connect();
+
+    try {
+      await client.query("BEGIN");
+
+      const crn = String(voucher?.CRN ?? "").trim();
+      const invoiceNo = String(voucher?.supplierInvoiceNo ?? "").trim();
+      const purchaseId = Number(crn);
+
+      if (!Number.isSafeInteger(purchaseId) || purchaseId <= 0 || !invoiceNo) {
+        throw new BadRequestError(
+          "The purchase voucher must include a valid CRN and supplierInvoiceNo."
+        );
+      }
+
+      const availableRowResult = await client.query(
+        `SELECT id
+         FROM public.material_received_information
+         WHERE purchase_id = $1
+           AND invoice_no = $2
+           AND (
+             purchase_details_tally IS NULL
+             OR purchase_details_tally = 'null'::jsonb
+           )
+         ORDER BY id ASC
+         LIMIT 1
+         FOR UPDATE`,
+        [purchaseId, invoiceNo]
+      );
+
+      if (availableRowResult.rows.length === 0) {
+        const matchingRowResult = await client.query(
+          `SELECT EXISTS (
+             SELECT 1
+             FROM public.material_received_information
+             WHERE purchase_id = $1 AND invoice_no = $2
+           ) AS has_match`,
+          [purchaseId, invoiceNo]
+        );
+
+        if (!matchingRowResult.rows[0].has_match) {
+          throw new BadRequestError(
+            `This purchase receiving does not exist in DB (CRN: ${crn}, invoice: ${invoiceNo}).`
+          );
+        }
+
+        throw new BadRequestError(
+          `Data already exists in DB for this purchase receiving (CRN: ${crn}, invoice: ${invoiceNo}).`
+        );
+      }
+
+      const availableRow = availableRowResult.rows[0];
+      const updateResult = await client.query(
+        `UPDATE public.material_received_information
+         SET purchase_details_tally = $1::jsonb
+         WHERE id = $2
+           AND (
+             purchase_details_tally IS NULL
+             OR purchase_details_tally = 'null'::jsonb
+           )
+         RETURNING id`,
+        [JSON.stringify({ receiving_details: voucher }), availableRow.id]
+      );
+
+      if (updateResult.rows.length === 0) {
+        throw new BadRequestError(
+          `Data already exists in DB for this purchase receiving (CRN: ${crn}, invoice: ${invoiceNo}).`
+        );
+      }
+
+      await client.query("COMMIT");
+      return {
+        id: updateResult.rows[0].id,
+        purchase_id: purchaseId,
+        invoice_no: invoiceNo,
+      };
+    } catch (err) {
+      await client.query("ROLLBACK");
       throw err;
     } finally {
       client.release();
