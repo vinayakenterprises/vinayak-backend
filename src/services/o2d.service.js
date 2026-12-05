@@ -3979,7 +3979,7 @@ class O2dService {
         let onTime = false;
 
         if (row.actual_dispatch_date) {
-          const plannedDeadline = addWorkingHours(row.actual_dispatch_date, 90);
+          const plannedDeadline = addWorkingHours(row.actual_dispatch_date, 99);
 
           if (!plannedDeadline) {
             throw new Error(
@@ -9360,7 +9360,7 @@ class O2dService {
           so.*,
           osr.invoice_no,
           osr.invoice_date::date AS invoice_date,
-          (osr.invoice_date::date + 10)::text AS planned_payment_date,
+          (osr.invoice_date::date + 11)::text AS planned_payment_date,
           osr.balance AS pending_balance,
           osr.is_collected
         FROM public.overdue_summary_report osr
@@ -9371,7 +9371,7 @@ class O2dService {
           AND osr.invoice_no IS NOT NULL
           AND BTRIM(osr.invoice_no::text) <> ''
           AND osr.invoice_date IS NOT NULL
-          AND (osr.invoice_date::date + 10) <= (NOW() AT TIME ZONE 'Asia/Kolkata')::date
+          AND (osr.invoice_date::date + 11) <= (NOW() AT TIME ZONE 'Asia/Kolkata')::date
           AND LOWER(BTRIM(COALESCE(so.dispatch_type, ''))) <> 'advance'
           AND LOWER(BTRIM(COALESCE(so.rod_size, ''))) <> 'dross'
           AND COALESCE(BTRIM(so.dispatch_info->>'dispatch_type'), '') <> 'Order Cancel'
