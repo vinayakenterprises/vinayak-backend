@@ -2277,7 +2277,8 @@ class O2dService {
     orderStatus,
     dispatchType,
     delayReason,
-    search = ""
+    search = "",
+    receivingProofPending = false
   ) {
     try {
       const requestedPage = Number(page);
@@ -2310,6 +2311,13 @@ class O2dService {
       `;
       const filterValues = [userId];
       let filteredWhereClause = baseWhereClause;
+
+      if (receivingProofPending) {
+        filteredWhereClause += `
+          AND NULLIF(TRIM(so.invoice_and_dispatch->>'invoice_completed_at'), '') IS NOT NULL
+          AND NULLIF(TRIM(so.receiving_details->>'completion_timestamp'), '') IS NULL
+        `;
+      }
 
       if (deliveryStartDate) {
         filterValues.push(deliveryStartDate);
