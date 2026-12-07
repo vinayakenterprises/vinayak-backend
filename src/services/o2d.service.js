@@ -4313,7 +4313,9 @@ class O2dService {
     COALESCE("planNew", '{}'::jsonb) AS "planNew",
     COALESCE("actualNew", '{}'::jsonb) AS "actualNew",
     COALESCE("monthPlanNew", '{}'::jsonb) AS "monthPlanNew",
-    COALESCE("monthActualNew", '{}'::jsonb) AS "monthActualNew"
+    COALESCE("monthActualNew", '{}'::jsonb) AS "monthActualNew",
+    COALESCE("scoreNew", '{}'::jsonb) AS "scoreNew",
+    COALESCE("monthScoreNew", '{}'::jsonb) AS "monthScoreNew"
   FROM public.crm_kpi_promises
   ORDER BY week_start;
 `;
@@ -4470,7 +4472,7 @@ class O2dService {
         throw new BadRequestError("Each update needs a weekStart.");
       }
 
-      for (const field of ["planNew", "actualNew"]) {
+      for (const field of ["planNew", "actualNew", "scoreNew"]) {
         const fieldValues = entry[field] || {};
 
         if (typeof fieldValues !== "object" || Array.isArray(fieldValues)) {
@@ -4501,13 +4503,15 @@ class O2dService {
             week_start,
             promised_data,
             "planNew",
-            "actualNew"
+            "actualNew",
+            "scoreNew"
           )
           VALUES (
             $1::date,
             '{}'::jsonb,
             $2::jsonb,
-            $3::jsonb
+            $3::jsonb,
+            $4::jsonb
           )
           ON CONFLICT (week_start)
           DO UPDATE SET
@@ -4517,12 +4521,16 @@ class O2dService {
             "actualNew" =
               COALESCE(existing."actualNew", '{}'::jsonb)
               || EXCLUDED."actualNew",
+            "scoreNew" =
+              COALESCE(existing."scoreNew", '{}'::jsonb)
+              || EXCLUDED."scoreNew",
             updated_at = NOW();
         `,
           [
             entry.weekStart,
             JSON.stringify(entry.planNew || {}),
             JSON.stringify(entry.actualNew || {}),
+            JSON.stringify(entry.scoreNew || {}),
           ]
         );
       }
@@ -4570,7 +4578,7 @@ class O2dService {
       throw new BadRequestError("monthStart must be the first day of a valid month.");
     }
 
-    for (const field of ["monthPlanNew", "monthActualNew"]) {
+    for (const field of ["monthPlanNew", "monthActualNew", "monthScoreNew"]) {
       const fieldValues = entry[field];
 
       if (!fieldValues || typeof fieldValues !== "object" || Array.isArray(fieldValues)) {
@@ -4601,7 +4609,8 @@ class O2dService {
         "planNew",
         "actualNew",
         "monthPlanNew",
-        "monthActualNew"
+        "monthActualNew",
+        "monthScoreNew"
       )
       VALUES (
         $1::date,
@@ -4609,7 +4618,8 @@ class O2dService {
         '{}'::jsonb,
         '{}'::jsonb,
         $2::jsonb,
-        $3::jsonb
+        $3::jsonb,
+        $4::jsonb
       )
       ON CONFLICT (week_start)
       DO UPDATE SET
@@ -4619,9 +4629,17 @@ class O2dService {
         "monthActualNew" =
           COALESCE(existing."monthActualNew", '{}'::jsonb)
           || EXCLUDED."monthActualNew",
+        "monthScoreNew" =
+          COALESCE(existing."monthScoreNew", '{}'::jsonb)
+          || EXCLUDED."monthScoreNew",
         updated_at = NOW();
       `,
-        [monthStart, JSON.stringify(entry.monthPlanNew), JSON.stringify(entry.monthActualNew)]
+        [
+          monthStart,
+          JSON.stringify(entry.monthPlanNew),
+          JSON.stringify(entry.monthActualNew),
+          JSON.stringify(entry.monthScoreNew),
+        ]
       );
 
       await client.query("COMMIT");
