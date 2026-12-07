@@ -672,7 +672,9 @@ class O2dController {
         });
       }
 
-      const data = await o2dService.getCrmKpiTotalDispatchActualByDate();
+      // const data = await o2dService.getCrmKpiTotalDispatchActualByDate();
+      const { startDate = null, endDate = null } = req.query;
+      const data = await o2dService.getCrmKpiTotalDispatchActualByDate(startDate, endDate);
 
       return res.status(200).json({
         status: "success",
@@ -696,7 +698,9 @@ class O2dController {
         });
       }
 
-      const data = await o2dService.getCrmKpiTotalPaymentCollectionPlanByDate();
+      // const data = await o2dService.getCrmKpiTotalPaymentCollectionPlanByDate();
+      const { startDate = null, endDate = null } = req.query;
+      const data = await o2dService.getCrmKpiTotalPaymentCollectionPlanByDate(startDate, endDate);
 
       return res.status(200).json({
         status: "success",
@@ -2735,6 +2739,30 @@ class O2dController {
   //     next(error);
   //   }
   // };
+
+  saveCrmKpiMonthlyValues = async (req, res, next) => {
+    try {
+      const role = req.user?.role?.toLowerCase();
+      const department = req.user?.department?.toLowerCase();
+
+      if (department !== "admin" || !["admin", "executive assistant"].includes(role)) {
+        return res.status(403).json({
+          status: "fail",
+          message: "Admin access required",
+        });
+      }
+
+      const data = await o2dService.saveCrmKpiMonthlyValues(req.body?.values);
+
+      return res.status(200).json({
+        status: "success",
+        message: "Monthly KPI values saved successfully",
+        data,
+      });
+    } catch (error) {
+      next(error);
+    }
+  };
 
   getCrmKpiTotalDispatchPlanByDate = async (req, res, next) => {
     try {

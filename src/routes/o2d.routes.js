@@ -470,6 +470,8 @@ router.get("/get-client-followup-history/:customerId", o2dController.getClientFo
 router.patch("/update-customer-category/:customerId", o2dController.updateCustomerCategory);
 router.put("/upsert-weekly-followup-column", o2dController.upsertWeeklyFollowupColumn);
 
+router.post("/save-crm-kpi-monthly-values", authMiddleware, o2dController.saveCrmKpiMonthlyValues);
+
 router.get("/sales-orders-summary", o2dController.getSalesOrdersSummary);
 
 export default router;
