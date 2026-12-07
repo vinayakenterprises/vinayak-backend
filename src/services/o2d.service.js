@@ -10629,6 +10629,50 @@ class O2dService {
       throw error;
     }
   }
+
+  async getSalesOrdersSummary({ page, pageSize }) {
+    const offset = (page - 1) * pageSize;
+
+    try {
+      const [dataRes, countRes] = await Promise.all([
+        pool.query(
+          `SELECT
+             so.id,
+             so.created_at                              AS "timestamp",
+             so.client_name                             AS "clientName",
+             so.rate                                    AS "rate",
+             so.quantity_mt                             AS "quantityMt",
+             so.sales_person_name                       AS "salesPerson",
+             so.dispatch_type                           AS "dispatchType",
+             so.dispatch_info ->> 'delay_reason'        AS "delayReason",
+             so.order_status                            AS "status",
+             (
+               SELECT STRING_AGG(inv ->> 'invoice', ', ')
+               FROM jsonb_array_elements(
+                 CASE
+                   WHEN jsonb_typeof(so.invoice_and_dispatch -> 'invoices') = 'array'
+                     THEN so.invoice_and_dispatch -> 'invoices'
+                   ELSE '[]'::jsonb
+                 END
+               ) AS inv
+             )                                          AS "invoiceNo"
+           FROM public.sales_orders so
+           ORDER BY so.created_at DESC, so.id DESC
+           LIMIT $1 OFFSET $2;`,
+          [pageSize, offset]
+        ),
+        pool.query(`SELECT COUNT(*)::int AS total FROM public.sales_orders;`),
+      ]);
+
+      return {
+        rows: dataRes.rows,
+        total: countRes.rows[0].total,
+      };
+    } catch (error) {
+      console.error("Error fetching sales orders summary:", error);
+      throw error;
+    }
+  }
 }
 
 export default new O2dService();
