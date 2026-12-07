@@ -3276,398 +3276,71 @@ class O2dService {
     }
   }
 
-  // async getCrmKpiTotalDispatchPlanByDate() {
-  //   const query = `
-  //   SELECT
-  //     id AS order_id,
-  //     sale_order_generation->'sale_order_details'->>'orderno' AS order_no,
-  //     client_name,
-  //     created_at,
-  //     delivery_date::date::text AS delivery_date,
-  //     NULLIF(BTRIM(vehicle_arrangement->>'actual_deliver_date'), '') IS NULL AS is_pending
-  //   FROM public.sales_orders
-  //   WHERE delivery_date IS NOT NULL
-  //     AND delivery_date::date <= (NOW() AT TIME ZONE 'Asia/Kolkata')::date
-  //     AND LOWER(BTRIM(COALESCE(rod_size, ''))) <> 'dross'
-  //     AND dispatch_info->>'dispatch_type' IS DISTINCT FROM 'Order Cancel'
-  //   ORDER BY delivery_date::date, id;
-  // `;
-
+  // async getCrmKpiTotalDispatchActualByDate() {
   //   const addDays = (dateString, days) => {
   //     const date = new Date(`${dateString}T00:00:00Z`);
   //     date.setUTCDate(date.getUTCDate() + days);
-  //     return date.toISOString().slice(0, 10);
-  //   };
-
-  //   const getWeekStart = (dateString) => {
-  //     const parts = getISTComponents(dateString);
-  //     if (!parts) return null;
-
-  //     const date = new Date(Date.UTC(parts.year, parts.month, parts.day));
-  //     date.setUTCDate(date.getUTCDate() - ((date.getUTCDay() + 6) % 7));
-  //     return date.toISOString().slice(0, 10);
-  //   };
-
-  //   try {
-  //     const { weekStart: currentWeekStart } = getCurrentKpiWeekDates();
-  //     const { rows } = await pool.query(query);
-  //     const groups = new Map();
-
-  //     const addToGroup = (date, row, originalPlanDate = null) => {
-  //       if (!groups.has(date)) {
-  //         groups.set(date, { date, plannedOrders: 0, details: [] });
-  //       }
-
-  //       const group = groups.get(date);
-  //       group.plannedOrders += 1;
-  //       group.details.push({
-  //         order_id: row.order_id,
-  //         order_no: row.order_no,
-  //         client_name: row.client_name,
-  //         created_at: row.created_at,
-  //         ...(originalPlanDate && {
-  //           is_carry_forward: true,
-  //           original_plan_date: originalPlanDate,
-  //         }),
-  //       });
-  //     };
-
-  //     for (const row of rows) {
-  //       const targetDate = getPlannedDeliveryTargetDate(row.delivery_date, WORK_CONFIG);
-  //       const plannedDate = targetDate ? getISTComponents(targetDate)?.dateString : null;
-
-  //       if (!plannedDate) continue;
-
-  //       // Original planned date par har order count hoga
-  //       addToGroup(plannedDate, row);
-
-  //       // actual_deliver_date mil gayi to carry forward nahi hoga
-  //       if (!row.is_pending) continue;
-
-  //       const originalWeekStart = getWeekStart(plannedDate);
-  //       if (!originalWeekStart || originalWeekStart >= currentWeekStart) continue;
-
-  //       // Current week tak har agle week mein carry forward
-  //       for (
-  //         let week = addDays(originalWeekStart, 7);
-  //         week <= currentWeekStart;
-  //         week = addDays(week, 7)
-  //       ) {
-  //         addToGroup(addDays(week, 3), row, plannedDate);
-  //       }
-  //     }
-
-  //     return [...groups.values()].sort((a, b) => a.date.localeCompare(b.date));
-  //   } catch (error) {
-  //     console.error("Error loading Total Dispatch plan by date:", error);
-  //     throw error;
-  //   }
-  // }
-
-  // async getCrmKpiTotalDispatchPlanByDate() {
-  //   const addDays = (dateString, days) => {
-  //     const date = new Date(`${dateString}T00:00:00Z`);
-  //     date.setUTCDate(date.getUTCDate() + days);
-  //     return date.toISOString().slice(0, 10);
-  //   };
-
-  //   const getWeekStart = (dateString) => {
-  //     const parts = getISTComponents(dateString);
-  //     if (!parts) return null;
-
-  //     const date = new Date(Date.UTC(parts.year, parts.month, parts.day));
-  //     date.setUTCDate(date.getUTCDate() - ((date.getUTCDay() + 6) % 7));
   //     return date.toISOString().slice(0, 10);
   //   };
 
   //   try {
   //     const { weekStart: currentWeekStart } = getCurrentKpiWeekDates();
   //     const currentWeekEnd = addDays(currentWeekStart, 6);
-  //     const todayIst = getISTComponents(new Date().toISOString())?.dateString;
 
   //     const query = `
   //     SELECT
-  //       id AS order_id,
-  //       sale_order_generation->'sale_order_details'->>'orderno' AS order_no,
-  //       client_name,
-  //       created_at,
-  //       delivery_date::date::text AS planned_delivery_date,
-  //       NULLIF(BTRIM(dispatch_info->>'dispatch_at'), '') AS actual_delivery_date,
-  //       NULLIF(BTRIM(vehicle_arrangement->>'actual_deliver_date'), '') IS NULL AS is_pending
-  //     FROM public.sales_orders
-  //     WHERE delivery_date IS NOT NULL
-  //       AND delivery_date::date <> $3::date
-  //       AND LOWER(BTRIM(COALESCE(rod_size, ''))) <> 'dross'
-  //       AND COALESCE(BTRIM(dispatch_info->>'dispatch_type'), '') <> 'Order Cancel'
+  //       so.id AS order_id,
+  //       so.sale_order_generation->'sale_order_details'->>'orderno' AS order_no,
+  //       so.client_name,
+  //       so.created_at,
+  //       so.delivery_date::date::text AS planned_delivery_date,
+  //       NULLIF(BTRIM(so.invoice_and_dispatch->>'actual_dispatch_date'), '') AS actual_delivery_date,
+  //       so.dispatch_info->>'delay_reason' AS delay_reason
+  //     FROM public.sales_orders so
+  //     WHERE NULLIF(BTRIM(so.invoice_and_dispatch->>'actual_dispatch_date'), '') IS NOT NULL
+  //       AND LOWER(BTRIM(COALESCE(so.rod_size, ''))) <> 'dross'
+  //       AND COALESCE(BTRIM(so.dispatch_info->>'dispatch_type'), '') <> 'Order Cancel'
   //       AND (
-  //         (delivery_date::date BETWEEN $1::date AND $2::date)
-  //         OR
-  //         (
-  //           delivery_date::date < $1::date
-  //           AND (
-  //             NULLIF(BTRIM(dispatch_info->>'dispatch_at'), '') IS NULL
-  //             OR (
-  //               NULLIF(BTRIM(dispatch_info->>'dispatch_at'), '') IS NOT NULL
-  //               AND ((dispatch_info->>'dispatch_at')::timestamp AT TIME ZONE 'UTC' AT TIME ZONE 'Asia/Kolkata')::date
-  //                   BETWEEN $1::date AND $2::date
-  //             )
-  //           )
-  //         )
-  //       )
-  //     ORDER BY delivery_date::date, id;
+  //         CASE
+  //           WHEN LENGTH(BTRIM(so.invoice_and_dispatch->>'actual_dispatch_date')) <= 10
+  //             THEN (so.invoice_and_dispatch->>'actual_dispatch_date')::date
+  //           ELSE ((so.invoice_and_dispatch->>'actual_dispatch_date')::timestamp AT TIME ZONE 'UTC' AT TIME ZONE 'Asia/Kolkata')::date
+  //         END
+  //       ) BETWEEN $1::date AND $2::date
+  //     ORDER BY actual_delivery_date, so.id;
   //   `;
 
-  //     const { rows } = await pool.query(query, [currentWeekStart, currentWeekEnd, todayIst]);
+  //     const { rows } = await pool.query(query, [currentWeekStart, currentWeekEnd]);
 
-  //     const groups = new Map();
-
-  //     const addToGroup = (date, row, originalPlanDate = null) => {
-  //       if (!groups.has(date)) {
-  //         groups.set(date, { date, plannedOrders: 0, details: [] });
-  //       }
-
-  //       const group = groups.get(date);
-  //       group.plannedOrders += 1;
-  //       group.details.push({
-  //         order_id: row.order_id,
-  //         order_no: row.order_no,
-  //         client_name: row.client_name,
-  //         created_at: row.created_at,
-  //         planned_delivery_date: row.planned_delivery_date,
-  //         actual_delivery_date: row.actual_delivery_date || null,
-  //         ...(originalPlanDate && {
-  //           is_carry_forward: true,
-  //           original_plan_date: originalPlanDate,
-  //         }),
-  //       });
-  //     };
-
-  //     for (const row of rows) {
-  //       const targetDate = getPlannedDeliveryTargetDate(row.planned_delivery_date, WORK_CONFIG);
-  //       const plannedDate = targetDate ? getISTComponents(targetDate)?.dateString : null;
-
-  //       if (!plannedDate || plannedDate === todayIst) continue;
-
-  //       addToGroup(plannedDate, row);
-
-  //       if (!row.is_pending) continue;
-
-  //       const originalWeekStart = getWeekStart(plannedDate);
-  //       if (!originalWeekStart || originalWeekStart >= currentWeekStart) continue;
-
-  //       for (
-  //         let week = addDays(originalWeekStart, 7);
-  //         week <= currentWeekStart;
-  //         week = addDays(week, 7)
-  //       ) {
-  //         const carryDate = addDays(week, 3);
-  //         if (carryDate !== todayIst) {
-  //           addToGroup(carryDate, row, plannedDate);
-  //         }
-  //       }
-  //     }
-
-  //     return [...groups.values()].sort((a, b) => a.date.localeCompare(b.date));
+  //     return rows.map((row) => ({
+  //       order_id: row.order_id,
+  //       order_no: row.order_no,
+  //       client_name: row.client_name,
+  //       created_at: row.created_at,
+  //       planned_delivery_date: row.planned_delivery_date,
+  //       actual_delivery_date: row.actual_delivery_date,
+  //       delay_reason: row.delay_reason,
+  //     }));
   //   } catch (error) {
-  //     console.error("Error loading Total Dispatch plan by date:", error);
+  //     console.error("Error loading Total Dispatch actual by date:", error);
   //     throw error;
   //   }
   // }
 
-  //   async getCrmKpiTotalDispatchActualByDate() {
-  //     // const query = `
-  //     //   WITH raw_dispatch_events AS (
-  //     //     SELECT
-  //     //       so.id AS order_id,
-  //     //       so.sale_order_generation->'sale_order_details'->>'orderno' AS order_no,
-  //     //       so.client_name,
-  //     //       so.created_at AS order_created_at,
-  //     //       NULLIF(BTRIM(event.item->>'dispatch_at'), '')::timestamp AS dispatch_at,
-  //     //       event.item->>'delay_reason' AS delay_reason
-  //     //     FROM public.sales_orders so
-  //     //     CROSS JOIN LATERAL jsonb_array_elements(
-  //     //       CASE
-  //     //         WHEN jsonb_typeof(so.dispatch_info->'history') = 'array'
-  //     //           THEN so.dispatch_info->'history'
-  //     //         ELSE '[]'::jsonb
-  //     //       END
-  //     //     ) AS event(item)
-  //     //     WHERE event.item->>'dispatch_type' = 'Dispatched'
-  //     //       AND event.item->>'dispatch_status' = 'true'
-  //     //       AND NULLIF(BTRIM(event.item->>'dispatch_at'), '') IS NOT NULL
-
-  //     //     UNION ALL
-
-  //     //     SELECT
-  //     //       so.id AS order_id,
-  //     //       so.sale_order_generation->'sale_order_details'->>'orderno' AS order_no,
-  //     //       so.client_name,
-  //     //       so.created_at AS order_created_at,
-  //     //       NULLIF(BTRIM(so.dispatch_info->>'dispatch_at'), '')::timestamp AS dispatch_at,
-  //     //       so.dispatch_info->>'delay_reason' AS delay_reason
-  //     //     FROM public.sales_orders so
-  //     //     WHERE so.dispatch_info->>'dispatch_type' = 'Dispatched'
-  //     //       AND so.dispatch_info->>'dispatch_status' = 'true'
-  //     //       AND NULLIF(BTRIM(so.dispatch_info->>'dispatch_at'), '') IS NOT NULL
-  //     //       AND CASE
-  //     //         WHEN jsonb_typeof(so.dispatch_info->'history') = 'array'
-  //     //           THEN jsonb_array_length(so.dispatch_info->'history') = 0
-  //     //         ELSE TRUE
-  //     //       END
-  //     //   ),
-  //     //   valid_events AS (
-  //     //     SELECT
-  //     //       order_id,
-  //     //       order_no,
-  //     //       client_name,
-  //     //       order_created_at,
-  //     //       dispatch_at::date AS dispatch_date,
-  //     //       dispatch_at,
-  //     //       delay_reason
-  //     //     FROM raw_dispatch_events
-  //     //     WHERE dispatch_at IS NOT NULL
-  //     //   ),
-  //     //   one_order_per_week AS (
-  //     //     SELECT DISTINCT ON (
-  //     //       order_id,
-  //     //       DATE_TRUNC('week', dispatch_date)::date
-  //     //     )
-  //     //       order_id,
-  //     //       order_no,
-  //     //       client_name,
-  //     //       order_created_at,
-  //     //       dispatch_date,
-  //     //       dispatch_at,
-  //     //       delay_reason
-  //     //     FROM valid_events
-  //     //     ORDER BY
-  //     //       order_id,
-  //     //       DATE_TRUNC('week', dispatch_date)::date,
-  //     //       dispatch_date,
-  //     //       dispatch_at
-  //     //   )
-  //     //   SELECT
-  //     //     dispatch_date::text AS date,
-  //     //     order_id,
-  //     //     order_no,
-  //     //     client_name,
-  //     //     order_created_at,
-  //     //     dispatch_at,
-  //     //     delay_reason
-  //     //   FROM one_order_per_week
-  //     //   ORDER BY dispatch_date, order_id;
-  //     // `;
-
-  //     const query = `
-  //   SELECT
-  //     so.id AS order_id,
-  //     so.sale_order_generation->'sale_order_details'->>'orderno' AS order_no,
-  //     so.client_name,
-  //     so.created_at AS order_created_at,
-  //     NULLIF(BTRIM(so.vehicle_arrangement->>'actual_deliver_date'), '')
-  //       AS actual_deliver_date,
-  //     so.dispatch_info->>'delay_reason' AS delay_reason
-  //   FROM public.sales_orders so
-  //   WHERE NULLIF(
-  //     BTRIM(so.vehicle_arrangement->>'actual_deliver_date'),
-  //     ''
-  //   ) IS NOT NULL
-  //     AND so.dispatch_info->>'dispatch_type' IS DISTINCT FROM 'Order Cancel'
-  //     AND LOWER(BTRIM(COALESCE(so.rod_size, ''))) <> 'dross'
-  //   ORDER BY so.id;
-  // `;
-
-  //     try {
-  //       const { rows } = await pool.query(query);
-  //       const groups = new Map();
-
-  //       // for (const row of rows) {
-  //       //   if (!groups.has(row.date)) {
-  //       //     groups.set(row.date, {
-  //       //       date: row.date,
-  //       //       actualOrders: 0,
-  //       //       onTimeOrders: 0,
-  //       //       clientDelayOrders: 0,
-  //       //       factoryDelayOrders: 0,
-  //       //       details: [],
-  //       //     });
-  //       //   }
-
-  //       //   const group = groups.get(row.date);
-  //       //   const reason = String(row.delay_reason || "").trim().toLowerCase();
-
-  //       //   group.actualOrders += 1;
-  //       //   if (reason === "on time") group.onTimeOrders += 1;
-  //       //   if (reason === "client") group.clientDelayOrders += 1;
-  //       //   if (reason === "factory") group.factoryDelayOrders += 1;
-
-  //       //   group.details.push({
-  //       //     order_id: row.order_id,
-  //       //     order_no: row.order_no,
-  //       //     client_name: row.client_name,
-  //       //     created_at: row.order_created_at,
-  //       //     dispatch_at: row.dispatch_at,
-  //       //     delay_reason: row.delay_reason,
-  //       //   });
-  //       // }
-
-  //       for (const row of rows) {
-  //         const date = getISTComponents(row.actual_deliver_date)?.dateString;
-
-  //         if (!date) {
-  //           throw new Error(
-  //             `Invalid Dispatch / Transport actual date for sales order ${row.order_id}.`
-  //           );
-  //         }
-
-  //         if (!groups.has(date)) {
-  //           groups.set(date, {
-  //             date,
-  //             actualOrders: 0,
-  //             onTimeOrders: 0,
-  //             clientDelayOrders: 0,
-  //             factoryDelayOrders: 0,
-  //             details: [],
-  //           });
-  //         }
-
-  //         const group = groups.get(date);
-  //         const reason = String(row.delay_reason || "")
-  //           .trim()
-  //           .toLowerCase();
-
-  //         group.actualOrders += 1;
-  //         if (reason === "on time") group.onTimeOrders += 1;
-  //         if (reason === "client") group.clientDelayOrders += 1;
-  //         if (reason === "factory") group.factoryDelayOrders += 1;
-
-  //         group.details.push({
-  //           order_id: row.order_id,
-  //           order_no: row.order_no,
-  //           client_name: row.client_name,
-  //           created_at: row.order_created_at,
-  //           actual_deliver_date: row.actual_deliver_date,
-  //           delay_reason: row.delay_reason,
-  //         });
-  //       }
-
-  //       return [...groups.values()];
-  //     } catch (error) {
-  //       console.error("Error loading Total Dispatch actual by date:", error);
-  //       throw error;
-  //     }
-  //   }
-
-  async getCrmKpiTotalDispatchActualByDate() {
+  async getCrmKpiTotalDispatchActualByDate(startDate = null, endDate = null) {
     const addDays = (dateString, days) => {
       const date = new Date(`${dateString}T00:00:00Z`);
       date.setUTCDate(date.getUTCDate() + days);
       return date.toISOString().slice(0, 10);
     };
 
+    const isDateOnly = (value) => typeof value === "string" && /^\d{4}-\d{2}-\d{2}$/.test(value);
+
     try {
       const { weekStart: currentWeekStart } = getCurrentKpiWeekDates();
-      const currentWeekEnd = addDays(currentWeekStart, 6);
+
+      const rangeStart = isDateOnly(startDate) ? startDate : currentWeekStart;
+      const rangeEnd = isDateOnly(endDate) ? endDate : addDays(rangeStart, 6);
 
       const query = `
       SELECT
@@ -3692,7 +3365,7 @@ class O2dService {
       ORDER BY actual_delivery_date, so.id;
     `;
 
-      const { rows } = await pool.query(query, [currentWeekStart, currentWeekEnd]);
+      const { rows } = await pool.query(query, [rangeStart, rangeEnd]);
 
       return rows.map((row) => ({
         order_id: row.order_id,
@@ -3730,58 +3403,62 @@ class O2dService {
   //     const currentWeekEnd = addDays(currentWeekStart, 6);
 
   //     const query = `
-  //       SELECT
-  //         so.id AS order_id,
-  //         so.sale_order_generation->'sale_order_details'->>'orderno' AS order_no,
-  //         so.client_name,
-  //         so.created_at,
-  //         osr.invoice_date::date::text AS invoice_date,
-  //         (osr.invoice_date::date + 10)::text AS planned_payment_date,
-  //         (date_trunc('week', osr.invoice_date::date + 10))::date::text AS bucket_week_start,
-  //         (date_trunc('week', osr.invoice_date::date + 10) + INTERVAL '6 days')::date::text AS bucket_week_end,
-  //         osr.balance AS pending_balance,
-  //         osr.is_collected,
-  //         so.payment_status->>'payment_done_at' AS payment_done_at,
-  //         so.payment_status->>'payment_status' AS payment_status
-  //       FROM public.overdue_summary_report osr
-  //       INNER JOIN public.sales_orders so
-  //         ON so.invoice_and_dispatch->'invoices' @> jsonb_build_array(
-  //           jsonb_build_object('invoice', osr.invoice_no)
-  //         )
-  //       WHERE osr.is_collected = false
-  //         AND osr.is_deleted = false
-  //         AND osr.invoice_date IS NOT NULL
-  //         AND LOWER(BTRIM(COALESCE(so.rod_size, ''))) <> 'dross'
-  //         AND COALESCE(BTRIM(so.dispatch_info->>'dispatch_type'), '') <> 'Order Cancel'
-  //         AND (
-  //           -- Current week planned payment dates
-  //           ((osr.invoice_date::date + 10) BETWEEN $1::date AND $2::date)
-  //           OR
-  //           -- Previous-week orders where payment is still not done (payment_done_at is null)
-  //           (
-  //             (osr.invoice_date::date + 10) < $1::date
-  //             AND NULLIF(BTRIM(so.payment_status->>'payment_done_at'), '') IS NULL
-  //             AND COALESCE(BTRIM(so.payment_status->>'payment_status'), '') <> 'true'
+  //       SELECT *
+  //       FROM (
+  //         SELECT DISTINCT ON (osr.invoice_no)
+  //           so.id AS order_id,
+  //           so.sale_order_generation->'sale_order_details'->>'orderno' AS order_no,
+  //           so.client_name,
+  //           so.created_at,
+  //           osr.invoice_no,
+  //           osr.invoice_date::date::text AS invoice_date,
+  //           (osr.invoice_date::date + 11)::text AS planned_payment_date,
+  //           (date_trunc('week', osr.invoice_date::date + 11))::date::text AS bucket_week_start,
+  //           (date_trunc('week', osr.invoice_date::date + 11) + INTERVAL '6 days')::date::text AS bucket_week_end,
+  //           osr.balance AS pending_balance,
+  //           osr.is_collected,
+  //           so.payment_status->>'payment_done_at' AS payment_done_at,
+  //           so.payment_status->>'payment_status' AS payment_status
+  //         FROM public.overdue_summary_report osr
+  //         INNER JOIN public.sales_orders so
+  //           ON so.invoice_and_dispatch->'invoices' @> jsonb_build_array(
+  //             jsonb_build_object('invoice', osr.invoice_no)
   //           )
-  //         )
-  //       ORDER BY planned_payment_date, so.id;
+  //         WHERE osr.is_collected = false
+  //           AND osr.is_deleted = false
+  //           AND osr.invoice_date IS NOT NULL
+  //           AND LOWER(BTRIM(COALESCE(so.rod_size, ''))) <> 'dross'
+  //           AND COALESCE(BTRIM(so.dispatch_info->>'dispatch_type'), '') <> 'Order Cancel'
+  //           AND (
+  //             -- Current week planned payment dates
+  //             ((osr.invoice_date::date + 11) BETWEEN $1::date AND $2::date)
+  //             OR
+  //             -- Previous-week orders where payment is still not done
+  //             (
+  //               (osr.invoice_date::date + 11) < $1::date
+  //               AND NULLIF(BTRIM(so.payment_status->>'payment_done_at'), '') IS NULL
+  //               AND COALESCE(BTRIM(so.payment_status->>'payment_status'), '') <> 'true'
+  //             )
+  //           )
+  //         ORDER BY osr.invoice_no, so.id, osr.invoice_date DESC
+  //       ) AS unique_invoices
+  //       ORDER BY planned_payment_date, order_id;
   //     `;
-
   //     const { rows } = await pool.query(query, [currentWeekStart, currentWeekEnd]);
 
   //     const collectionPlan = [];
 
-  //     const pushItem = (row, originalPlanDate = null) => {
+  //     const pushItem = (row, originalPlanDate = null, week = null) => {
   //       collectionPlan.push({
   //         order_id: row.order_id,
   //         order_no: row.order_no,
   //         client_name: row.client_name,
   //         created_at: row.created_at,
   //         invoice_date: row.invoice_date,
-  //         bucket_week_start: row.bucket_week_start,
-  //         bucket_week_end: row.bucket_week_end,
+  //         bucket_week_start: week || row.bucket_week_start,
+  //         bucket_week_end: week ? addDays(week, 6) : row.bucket_week_end,
   //         pending_balance: Number(row.pending_balance ?? 0),
-  //         planned_payment_date: originalPlanDate || row.planned_payment_date,
+  //         planned_payment_date: week || row.planned_payment_date,
   //         payment_done_at: row.payment_done_at || null,
   //         payment_status: row.payment_status ?? row.is_collected,
   //         ...(originalPlanDate && {
@@ -3814,7 +3491,7 @@ class O2dService {
   //         week <= currentWeekStart;
   //         week = addDays(week, 7)
   //       ) {
-  //         pushItem(row, plannedDate);
+  //         pushItem(row, plannedDate, week);
   //       }
   //     }
 
@@ -3825,7 +3502,7 @@ class O2dService {
   //   }
   // }
 
-  async getCrmKpiTotalPaymentCollectionPlanByDate() {
+  async getCrmKpiTotalPaymentCollectionPlanByDate(startDate = null, endDate = null) {
     const addDays = (dateString, days) => {
       const date = new Date(`${dateString}T00:00:00Z`);
       date.setUTCDate(date.getUTCDate() + days);
@@ -3841,9 +3518,14 @@ class O2dService {
       return date.toISOString().slice(0, 10);
     };
 
+    const isDateOnly = (value) => typeof value === "string" && /^\d{4}-\d{2}-\d{2}$/.test(value);
+
     try {
       const { weekStart: currentWeekStart } = getCurrentKpiWeekDates();
-      const currentWeekEnd = addDays(currentWeekStart, 6);
+
+      const rangeStart = isDateOnly(startDate) ? startDate : currentWeekStart;
+      const rangeEnd = isDateOnly(endDate) ? endDate : addDays(rangeStart, 6);
+      const isViewingCurrentWeek = rangeStart === currentWeekStart;
 
       const query = `
         SELECT *
@@ -3867,18 +3549,17 @@ class O2dService {
             ON so.invoice_and_dispatch->'invoices' @> jsonb_build_array(
               jsonb_build_object('invoice', osr.invoice_no)
             )
-          WHERE osr.is_collected = false
+          WHERE (osr.is_collected = false OR $3::boolean = false)
             AND osr.is_deleted = false
             AND osr.invoice_date IS NOT NULL
             AND LOWER(BTRIM(COALESCE(so.rod_size, ''))) <> 'dross'
             AND COALESCE(BTRIM(so.dispatch_info->>'dispatch_type'), '') <> 'Order Cancel'
             AND (
-              -- Current week planned payment dates
               ((osr.invoice_date::date + 11) BETWEEN $1::date AND $2::date)
               OR
-              -- Previous-week orders where payment is still not done
               (
-                (osr.invoice_date::date + 11) < $1::date
+                $3::boolean = true
+                AND (osr.invoice_date::date + 11) < $1::date
                 AND NULLIF(BTRIM(so.payment_status->>'payment_done_at'), '') IS NULL
                 AND COALESCE(BTRIM(so.payment_status->>'payment_status'), '') <> 'true'
               )
@@ -3887,13 +3568,15 @@ class O2dService {
         ) AS unique_invoices
         ORDER BY planned_payment_date, order_id;
       `;
-      const { rows } = await pool.query(query, [currentWeekStart, currentWeekEnd]);
+
+      const { rows } = await pool.query(query, [rangeStart, rangeEnd, isViewingCurrentWeek]);
 
       const collectionPlan = [];
 
       const pushItem = (row, originalPlanDate = null, week = null) => {
         collectionPlan.push({
           order_id: row.order_id,
+          invoice_no: row.invoice_no,
           order_no: row.order_no,
           client_name: row.client_name,
           created_at: row.created_at,
@@ -3919,6 +3602,8 @@ class O2dService {
         }
 
         pushItem(row);
+
+        if (!isViewingCurrentWeek) continue;
 
         const isUnpaid =
           !String(row.payment_done_at || "").trim() &&
@@ -4141,161 +3826,6 @@ class O2dService {
       throw error;
     }
   }
-
-  // async getCrmKpiPromises() {
-  //   const query = `
-  //     SELECT
-  //       TO_CHAR(week_start, 'YYYY-MM-DD') AS "weekStart",
-  //       metric_id AS "metricId",
-  //       promised_value::DOUBLE PRECISION AS "promisedValue"
-  //     FROM public.crm_kpi_promises
-  //     ORDER BY week_start, metric_id;
-  //   `;
-
-  //   try {
-  //     const { rows } = await pool.query(query);
-  //     return rows;
-  //   } catch (error) {
-  //     console.error("Error loading CRM KPI promises:", error);
-  //     throw error;
-  //   }
-  // }
-
-  // async saveCrmKpiPromises(promises) {
-  //   const allowedMetricIds = new Set([
-  //     "otd",
-  //     "otd_ontime",
-  //     "paycoll",
-  //     "paycoll_ontime",
-  //     "avg_closing_days",
-  //   ]);
-
-  //   if (!Array.isArray(promises) || promises.length === 0) {
-  //     throw new BadRequestError("At least one promise entry is required.");
-  //   }
-
-  //   const keys = new Set();
-
-  //   const validatedPromises = promises.map((entry) => {
-  //     if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
-  //       throw new BadRequestError("Promise entry must be an object.");
-  //     }
-
-  //     const { weekStart, metricId, promisedValue } = entry;
-
-  //     if (
-  //       typeof weekStart !== "string" ||
-  //       !/^\d{4}-\d{2}-\d{2}$/.test(weekStart)
-  //     ) {
-  //       throw new BadRequestError("A valid weekStart date is required.");
-  //     }
-
-  //     const startDate = new Date(`${weekStart}T00:00:00.000Z`);
-
-  //     if (
-  //       Number.isNaN(startDate.getTime()) ||
-  //       startDate.toISOString().slice(0, 10) !== weekStart ||
-  //       startDate.getUTCDay() !== 1
-  //     ) {
-  //       throw new BadRequestError("weekStart must be a valid Monday.");
-  //     }
-
-  //     const thursday = new Date(startDate);
-  //     thursday.setUTCDate(thursday.getUTCDate() + 3);
-  //     const weekMonth = `${thursday.getUTCFullYear()}-${String(
-  //       thursday.getUTCMonth() + 1
-  //     ).padStart(2, "0")}`;
-
-  //     if (weekMonth < "2026-11") {
-  //       throw new BadRequestError("Promises before November 2026 are unavailable.");
-  //     }
-
-  //     if (!allowedMetricIds.has(metricId)) {
-  //       throw new BadRequestError(`Promises are not allowed for metric ${metricId}.`);
-  //     }
-
-  //     if (
-  //       promisedValue !== null &&
-  //       (typeof promisedValue !== "number" ||
-  //         !Number.isFinite(promisedValue) ||
-  //         promisedValue < 0)
-  //     ) {
-  //       throw new BadRequestError(
-  //         "Promised value must be a non-negative number or null."
-  //       );
-  //     }
-
-  //     const key = `${weekStart}:${metricId}`;
-
-  //     if (keys.has(key)) {
-  //       throw new BadRequestError("Duplicate week and metric promise.");
-  //     }
-
-  //     keys.add(key);
-  //     return { weekStart, metricId, promisedValue };
-  //   });
-
-  //   const client = await pool.connect();
-
-  //   try {
-  //     await client.query("BEGIN");
-
-  //     for (const promise of validatedPromises) {
-  //       if (promise.promisedValue === null) {
-  //         await client.query(
-  //           `
-  //             DELETE FROM public.crm_kpi_promises
-  //             WHERE week_start = $1::date
-  //               AND metric_id = $2;
-  //           `,
-  //           [promise.weekStart, promise.metricId]
-  //         );
-  //       } else {
-  //         await client.query(
-  //           `
-  //             INSERT INTO public.crm_kpi_promises (
-  //               week_start,
-  //               metric_id,
-  //               promised_value
-  //             )
-  //             VALUES ($1::date, $2, $3)
-  //             ON CONFLICT (week_start, metric_id)
-  //             DO UPDATE SET
-  //               promised_value = EXCLUDED.promised_value,
-  //               updated_at = NOW();
-  //           `,
-  //           [promise.weekStart, promise.metricId, promise.promisedValue]
-  //         );
-  //       }
-  //     }
-
-  //     const weekStarts = [
-  //       ...new Set(validatedPromises.map((promise) => promise.weekStart)),
-  //     ];
-
-  //     const { rows } = await client.query(
-  //       `
-  //         SELECT
-  //           TO_CHAR(week_start, 'YYYY-MM-DD') AS "weekStart",
-  //           metric_id AS "metricId",
-  //           promised_value::DOUBLE PRECISION AS "promisedValue"
-  //         FROM public.crm_kpi_promises
-  //         WHERE week_start = ANY($1::date[])
-  //         ORDER BY week_start, metric_id;
-  //       `,
-  //       [weekStarts]
-  //     );
-
-  //     await client.query("COMMIT");
-  //     return rows;
-  //   } catch (error) {
-  //     await client.query("ROLLBACK");
-  //     console.error("Error saving CRM KPI promises:", error);
-  //     throw error;
-  //   } finally {
-  //     client.release();
-  //   }
-  // }
 
   async getCrmKpiPromises() {
     //   const query = `
@@ -8995,100 +8525,6 @@ class O2dService {
     }
   }
 
-  // async getCrmDelayDispatchDataThisWeek(startDate = null, endDate = null) {
-  //   const addDays = (dateString, days) => {
-  //     const date = new Date(`${dateString}T00:00:00Z`);
-  //     date.setUTCDate(date.getUTCDate() + days);
-  //     return date.toISOString().slice(0, 10);
-  //   };
-
-  //   try {
-  //     const { weekStart: defaultWeekStart } = getCurrentKpiWeekDates();
-  //     const weekStart = startDate || defaultWeekStart;
-  //     const weekEnd = endDate || addDays(weekStart, 6);
-
-  //     const query = `
-  //       WITH normalized_orders AS (
-  //         SELECT
-  //           so.*,
-  //           so.delivery_date::date AS planned_delivery_date,
-  //           ((NULLIF(BTRIM(so.vehicle_arrangement->>'actual_deliver_date'), ''))::timestamptz
-  //             AT TIME ZONE 'Asia/Kolkata') AS actual_delivery_date,
-  //           NULLIF(BTRIM(so.invoice_and_dispatch->>'actual_dispatch_date'), '')
-  //             AS invoice_completed_date
-  //         FROM public.sales_orders so
-  //         WHERE so.delivery_date IS NOT NULL
-  //           AND so.order_status = 'Order Completed'
-  //           AND NULLIF(BTRIM(so.vehicle_arrangement->>'actual_deliver_date'), '') IS NOT NULL
-  //           AND LOWER(BTRIM(COALESCE(so.rod_size, ''))) <> 'dross'
-  //           AND COALESCE(BTRIM(so.dispatch_info->>'dispatch_type'), '') <> 'Order Cancel'
-  //       )
-  //       SELECT *
-  //       FROM normalized_orders
-  //       WHERE planned_delivery_date BETWEEN $1::date AND $2::date
-  //         AND actual_delivery_date::date BETWEEN $1::date AND $2::date
-  //         AND planned_delivery_date < actual_delivery_date::date
-  //       ORDER BY planned_delivery_date ASC, id ASC;
-  //     `;
-
-  //     const result = await pool.query(query, [weekStart, weekEnd]);
-
-  //     return result.rows;
-  //   } catch (error) {
-  //     console.error("Error loading delayed dispatch data for this week:", error);
-  //     throw error;
-  //   }
-  // }
-
-  // async getCrmDelayDispatchDataThisWeek(startDate = null, endDate = null) {
-  //   const addDays = (dateString, days) => {
-  //     const date = new Date(`${dateString}T00:00:00Z`);
-  //     date.setUTCDate(date.getUTCDate() + days);
-  //     return date.toISOString().slice(0, 10);
-  //   };
-
-  //   try {
-  //     const { weekStart: defaultWeekStart } = getCurrentKpiWeekDates();
-  //     const weekStart = startDate || defaultWeekStart;
-  //     const weekEnd = endDate || addDays(weekStart, 6);
-
-  //     const query = `
-  //       WITH normalized_orders AS (
-  //         SELECT
-  //           so.*,
-  //           so.delivery_date::date AS planned_delivery_date,
-  //           CASE
-  //             WHEN NULLIF(BTRIM(so.invoice_and_dispatch->>'actual_dispatch_date'), '') IS NULL THEN NULL
-  //             WHEN LENGTH(BTRIM(so.invoice_and_dispatch->>'actual_dispatch_date')) <= 10
-  //               THEN ((so.invoice_and_dispatch->>'actual_dispatch_date')::date::timestamp AT TIME ZONE 'Asia/Kolkata')
-  //             ELSE ((so.invoice_and_dispatch->>'actual_dispatch_date')::timestamp AT TIME ZONE 'UTC' AT TIME ZONE 'Asia/Kolkata')
-  //           END AS actual_delivery_date,
-  //           NULLIF(BTRIM(so.invoice_and_dispatch->>'actual_dispatch_date'), '')
-  //             AS invoice_completed_date
-  //         FROM public.sales_orders so
-  //         WHERE so.delivery_date IS NOT NULL
-  //           AND so.order_status = 'Order Completed'
-  //           AND NULLIF(BTRIM(so.invoice_and_dispatch->>'actual_dispatch_date'), '') IS NOT NULL
-  //           AND LOWER(BTRIM(COALESCE(so.rod_size, ''))) <> 'dross'
-  //           AND COALESCE(BTRIM(so.dispatch_info->>'dispatch_type'), '') <> 'Order Cancel'
-  //       )
-  //       SELECT *
-  //       FROM normalized_orders
-  //       WHERE planned_delivery_date BETWEEN $1::date AND $2::date
-  //         AND actual_delivery_date::date BETWEEN $1::date AND $2::date
-  //         AND planned_delivery_date < actual_delivery_date::date
-  //       ORDER BY planned_delivery_date ASC, id ASC;
-  //     `;
-
-  //     const result = await pool.query(query, [weekStart, weekEnd]);
-
-  //     return result.rows;
-  //   } catch (error) {
-  //     console.error("Error loading delayed dispatch data for this week:", error);
-  //     throw error;
-  //   }
-  // }
-
   async getCrmDelayDispatchDataThisWeek(startDate = null, endDate = null) {
     const addDays = (dateString, days) => {
       const date = new Date(`${dateString}T00:00:00Z`);
@@ -9145,93 +8581,6 @@ class O2dService {
       throw error;
     }
   }
-
-  // async getCrmDelayDispatchBacklogDataThisWeek(startDate = null, endDate = null) {
-  //   const addDays = (dateString, days) => {
-  //     const date = new Date(`${dateString}T00:00:00Z`);
-  //     date.setUTCDate(date.getUTCDate() + days);
-  //     return date.toISOString().slice(0, 10);
-  //   };
-
-  //   try {
-  //     const { weekStart: defaultWeekStart } = getCurrentKpiWeekDates();
-  //     const weekStart = startDate || defaultWeekStart;
-  //     const weekEnd = endDate || addDays(weekStart, 6);
-
-  //     const query = `
-  //       WITH normalized_orders AS (
-  //         SELECT
-  //           so.*,
-  //           ((so.delivery_date::timestamp + INTERVAL '18 hours')
-  //             AT TIME ZONE 'Asia/Kolkata') AS planned_date,
-  //           ((NULLIF(BTRIM(so.vehicle_arrangement->>'actual_deliver_date'), ''))::timestamptz
-  //             AT TIME ZONE 'Asia/Kolkata') AS actual_delivery_date,
-  //           CASE
-  //             WHEN NULLIF(BTRIM(so.invoice_and_dispatch->>'actual_dispatch_date'), '') IS NULL THEN NULL
-  //             WHEN LENGTH(BTRIM(so.invoice_and_dispatch->>'actual_dispatch_date')) <= 10
-  //               THEN ((so.invoice_and_dispatch->>'actual_dispatch_date')::date::timestamp AT TIME ZONE 'Asia/Kolkata')
-  //             ELSE ((so.invoice_and_dispatch->>'actual_dispatch_date')::timestamp AT TIME ZONE 'UTC' AT TIME ZONE 'Asia/Kolkata')
-  //           END AS invoice_completed_date
-  //         FROM public.sales_orders so
-  //         WHERE so.delivery_date IS NOT NULL
-  //           AND so.order_status = 'Order Completed'
-  //           AND NULLIF(BTRIM(so.vehicle_arrangement->>'actual_deliver_date'), '') IS NOT NULL
-  //           AND LOWER(BTRIM(COALESCE(so.rod_size, ''))) <> 'dross'
-  //           AND COALESCE(BTRIM(so.dispatch_info->>'dispatch_type'), '') <> 'Order Cancel'
-  //       )
-  //       SELECT *
-  //       FROM normalized_orders
-  //       WHERE planned_date::date < $1::date
-  //         AND actual_delivery_date::date BETWEEN $1::date AND $2::date
-  //         AND planned_date::date <= (NOW() AT TIME ZONE 'Asia/Kolkata')::date
-  //         AND actual_delivery_date::date <= (NOW() AT TIME ZONE 'Asia/Kolkata')::date
-  //       ORDER BY actual_delivery_date ASC, id ASC;
-  //     `;
-
-  //     const result = await pool.query(query, [weekStart, weekEnd]);
-
-  //     return result.rows.map((row) => ({
-  //       ...row,
-  //       planned_date: row.planned_date ? formatToIST(row.planned_date) : null,
-  //       actual_delivery_date: row.actual_delivery_date
-  //         ? formatToIST(row.actual_delivery_date)
-  //         : null,
-  //       invoice_completed_date: row.invoice_completed_date
-  //         ? formatToIST(row.invoice_completed_date)
-  //         : null,
-  //     }));
-  //   } catch (error) {
-  //     console.error("Error loading delayed dispatch backlog data for this week:", error);
-  //     throw error;
-  //   }
-  // }
-
-  // async getCrmPendingPaymentsData() {
-  //   try {
-  //     const query = `
-  //       SELECT
-  //         *,
-  //         (vehicle_arrangement->>'actual_deliver_date')::timestamptz
-  //           + INTERVAL '10 days' AS planned_payment_date
-  //       FROM sales_orders
-  //       WHERE vehicle_arrangement->>'actual_deliver_date' IS NOT NULL
-  //         AND payment_status->>'payment_done_at' IS NULL
-  //         AND (
-  //           payment_status IS NULL
-  //           OR payment_status->>'payment_status' IS DISTINCT FROM 'true'
-  //         );
-  //     `;
-  //     const result = await pool.query(query);
-  //     return result.rows.map((row) => ({
-  //       ...row,
-  //       planned_payment_date: row.planned_payment_date
-  //         ? formatToIST(row.planned_payment_date)
-  //         : null,
-  //     }));
-  //   } catch (error) {
-  //     throw error;
-  //   }
-  // }
 
   async getCrmDelayDispatchBacklogDataThisWeek(startDate = null, endDate = null) {
     const addDays = (dateString, days) => {
@@ -9290,87 +8639,6 @@ class O2dService {
     }
   }
 
-  // async getCrmPendingPaymentsData() {
-  //   try {
-  //     //   const query = `
-  //     //   SELECT
-  //     //     *,
-  //     //     (vehicle_arrangement->>'actual_deliver_date')::timestamptz
-  //     //       + INTERVAL '10 days' AS planned_payment_date
-  //     //   FROM sales_orders
-  //     //   WHERE vehicle_arrangement->>'actual_deliver_date' IS NOT NULL
-  //     //     AND payment_status->>'payment_done_at' IS NULL
-  //     //     AND (
-  //     //       payment_status IS NULL
-  //     //       OR payment_status->>'payment_status' IS DISTINCT FROM 'true'
-  //     //     )
-  //     //     AND LOWER(BTRIM(COALESCE(rod_size, ''))) <> 'dross'
-  //     //     AND dispatch_info->>'dispatch_type' IS DISTINCT FROM 'Order Cancel';
-  //     // `;
-
-  //     const query = `
-  //     SELECT
-  //       *,
-  //       NULLIF(BTRIM(vehicle_arrangement->>'actual_deliver_date'), '')::timestamptz
-  //         + INTERVAL '10 days' AS planned_payment_date
-  //     FROM sales_orders
-  //     WHERE NULLIF(BTRIM(vehicle_arrangement->>'actual_deliver_date'), '') IS NOT NULL
-  //       AND NULLIF(BTRIM(payment_status->>'payment_done_at'), '') IS NULL
-  //       AND payment_status->>'payment_status' IS DISTINCT FROM 'true'
-  //       AND (
-  //         (NULLIF(BTRIM(vehicle_arrangement->>'actual_deliver_date'), '')::timestamptz
-  //           + INTERVAL '10 days') AT TIME ZONE 'Asia/Kolkata'
-  //       )::date <= (NOW() AT TIME ZONE 'Asia/Kolkata')::date
-  //       AND LOWER(BTRIM(COALESCE(rod_size, ''))) <> 'dross'
-  //       AND dispatch_info->>'dispatch_type' IS DISTINCT FROM 'Order Cancel'
-  //     ORDER BY planned_payment_date, id;
-  //   `;
-
-  //     const result = await pool.query(query);
-
-  //     return result.rows.map((row) => ({
-  //       ...row,
-  //       planned_payment_date: row.planned_payment_date
-  //         ? formatToIST(row.planned_payment_date)
-  //         : null,
-  //     }));
-  //   } catch (error) {
-  //     throw error;
-  //   }
-  // }
-
-  // async getCrmPendingPaymentsData() {
-  //   try {
-  //     const query = `
-  //       SELECT
-  //         so.*,
-  //         osr.invoice_date::date AS invoice_date,
-  //         (osr.invoice_date::date + 10)::text AS planned_payment_date,
-  //         osr.balance AS pending_balance,
-  //         osr.is_collected
-  //       FROM public.overdue_summary_report osr
-  //       INNER JOIN public.sales_orders so
-  //         ON so.invoice_and_dispatch->'invoices' @> jsonb_build_array(
-  //           jsonb_build_object('invoice', osr.invoice_no)
-  //         )
-  //       WHERE osr.is_collected = false
-  //         AND osr.is_deleted = false
-  //         AND osr.invoice_date IS NOT NULL
-  //         AND (osr.invoice_date::date + 10) <= (NOW() AT TIME ZONE 'Asia/Kolkata')::date
-  //         AND LOWER(BTRIM(COALESCE(so.rod_size, ''))) <> 'dross'
-  //         AND COALESCE(BTRIM(so.dispatch_info->>'dispatch_type'), '') <> 'Order Cancel'
-  //       ORDER BY planned_payment_date, so.id;
-  //     `;
-
-  //     const result = await pool.query(query);
-
-  //     return result.rows;
-  //   } catch (error) {
-  //     console.error("Error loading pending payments data:", error);
-  //     throw error;
-  //   }
-  // }
-
   async getCrmPendingPaymentsData() {
     try {
       const query = `
@@ -9404,136 +8672,6 @@ class O2dService {
       throw error;
     }
   }
-
-  //   async getCrmPaymentsDelayDataThisWeek(startDate, endDate) {
-  //     try {
-  //       // const query = `
-  //       //   SELECT
-  //       //     *,
-  //       //     (vehicle_arrangement->>'actual_deliver_date')::timestamptz
-  //       //       + INTERVAL '10 days' AS planned_payment_date,
-
-  //       //     (payment_status->>'payment_done_at')::timestamptz
-  //       //       AS actual_payment_date
-
-  //       //   FROM sales_orders
-  //       //   WHERE vehicle_arrangement->>'actual_deliver_date' IS NOT NULL
-  //       //     AND payment_status->>'payment_status' = 'true'
-
-  //       //     AND (
-  //       //       (vehicle_arrangement->>'actual_deliver_date')::timestamptz
-  //       //         + INTERVAL '10 days'
-  //       //     ) >= COALESCE(
-  //       //       $1::date::timestamp AT TIME ZONE 'Asia/Kolkata',
-  //       //       '-infinity'::timestamptz
-  //       //     )
-
-  //       //     AND (
-  //       //       (vehicle_arrangement->>'actual_deliver_date')::timestamptz
-  //       //         + INTERVAL '10 days'
-  //       //     ) < COALESCE(
-  //       //       ($2::date + 1)::timestamp AT TIME ZONE 'Asia/Kolkata',
-  //       //       'infinity'::timestamptz
-  //       //     )
-
-  //       //     AND (payment_status->>'payment_done_at')::timestamptz
-  //       //       >= COALESCE(
-  //       //         $1::date::timestamp AT TIME ZONE 'Asia/Kolkata',
-  //       //         '-infinity'::timestamptz
-  //       //       )
-
-  //       //     AND (payment_status->>'payment_done_at')::timestamptz
-  //       //       < COALESCE(
-  //       //         ($2::date + 1)::timestamp AT TIME ZONE 'Asia/Kolkata',
-  //       //         'infinity'::timestamptz
-  //       //       );
-  //       // `;
-
-  //       const query = `
-  //   SELECT
-  //     *,
-  //     (vehicle_arrangement->>'actual_deliver_date')::timestamptz
-  //       AS actual_deliver_date,
-
-  //     (vehicle_arrangement->>'actual_deliver_date')::timestamptz
-  //       + INTERVAL '10 days' AS planned_payment_date,
-
-  //     (payment_status->>'payment_done_at')::timestamptz
-  //       AS actual_payment_date
-
-  //   FROM sales_orders
-  //   WHERE vehicle_arrangement->>'actual_deliver_date' IS NOT NULL
-  //     AND payment_status->>'payment_status' = 'true'
-
-  //     -- Actual delivery date range
-  //     AND (vehicle_arrangement->>'actual_deliver_date')::timestamptz
-  //       >= COALESCE($1::date, '-infinity'::date)
-
-  //     AND (vehicle_arrangement->>'actual_deliver_date')::timestamptz
-  //       < COALESCE($2::date + 1, 'infinity'::date)
-
-  //     -- Planned payment date range (delivery date + 10 days)
-  //     AND (
-  //       (vehicle_arrangement->>'actual_deliver_date')::timestamptz
-  //         + INTERVAL '10 days'
-  //     ) >= COALESCE($1::date, '-infinity'::date)
-
-  //     AND (
-  //       (vehicle_arrangement->>'actual_deliver_date')::timestamptz
-  //         + INTERVAL '10 days'
-  //     ) < COALESCE($2::date + 1, 'infinity'::date)
-
-  //     -- Actual payment date range
-  //     AND (payment_status->>'payment_done_at')::timestamptz
-  //       >= COALESCE($1::date, '-infinity'::date)
-
-  //       AND LOWER(BTRIM(COALESCE(rod_size, ''))) <> 'dross'
-  // AND dispatch_info->>'dispatch_type' IS DISTINCT FROM 'Order Cancel'
-
-  //     AND (payment_status->>'payment_done_at')::timestamptz
-  //       < COALESCE($2::date + 1, 'infinity'::date)
-  //       AND (created_at AT TIME ZONE 'Asia/Kolkata')::date
-  //   <= (NOW() AT TIME ZONE 'Asia/Kolkata')::date;
-  // `;
-  //       const result = await pool.query(query, [startDate || null, endDate || null]);
-  //       return result.rows;
-  //     } catch (error) {
-  //       throw error;
-  //     }
-  //   }
-
-  // async getCrmComplaintsDataThisWeek(startDate, endDate) {
-  //   try {
-  //     const query = `
-  // SELECT
-  //   ci.sale_order_id::int AS order_id,
-  //   so.client_name AS vendor_name,
-  //   so.quantity_mt AS quantity,
-  //   so.invoice_and_dispatch->'invoices'->0->>'invoice' AS invoice,
-
-  //   ci.created_at AS received_date,
-  //   ci.description AS issue_details,
-  //   ci.complaint_status AS status,
-  //   ci.documents AS docs,
-  // ci.is_within_tat AS tat_status,
-  // ci.replacement_info AS replacement_info
-
-  // FROM complaint_info ci
-  // LEFT JOIN sales_orders so
-  //   ON so.id = ci.sale_order_id
-
-  //     WHERE ci.created_at >= COALESCE($1::date, '-infinity'::date)
-  //       AND ci.created_at < COALESCE($2::date + 1, 'infinity'::date)
-  //       AND ci.replacement_info IS NULL
-  //        AND LOWER(BTRIM(COALESCE(so.rod_size, ''))) <> 'dross'
-  // AND so.dispatch_info->>'dispatch_type' IS DISTINCT FROM 'Order Cancel';
-  //   `;
-  //     const result = await pool.query(query, [startDate || null, endDate || null]);
-  //     return result.rows;
-  //   } catch (error) {
-  //     throw error;
-  //   }
-  // }
 
   async getCrmPaymentsDelayDataThisWeek(startDate = null, endDate = null) {
     const addDays = (dateString, days) => {
@@ -9680,117 +8818,6 @@ class O2dService {
     }
   }
 
-  // CRM Work Report Services
-
-  // async getCrmKpiTotalDispatchPlanByDate() {
-  //   const addDays = (dateString, days) => {
-  //     const date = new Date(`${dateString}T00:00:00Z`);
-  //     date.setUTCDate(date.getUTCDate() + days);
-  //     return date.toISOString().slice(0, 10);
-  //   };
-
-  //   const getWeekStart = (dateString) => {
-  //     const parts = getISTComponents(dateString);
-  //     if (!parts) return null;
-
-  //     const date = new Date(Date.UTC(parts.year, parts.month, parts.day));
-  //     date.setUTCDate(date.getUTCDate() - ((date.getUTCDay() + 6) % 7));
-  //     return date.toISOString().slice(0, 10);
-  //   };
-
-  //   try {
-  //     const { weekStart: currentWeekStart } = getCurrentKpiWeekDates();
-  //     const currentWeekEnd = addDays(currentWeekStart, 6);
-  //     const todayIst = getISTComponents(new Date().toISOString())?.dateString;
-
-  //     const query = `
-  //     SELECT
-  //       id AS order_id,
-  //       sale_order_generation->'sale_order_details'->>'orderno' AS order_no,
-  //       client_name,
-  //       created_at,
-  //       delivery_date::date::text AS planned_delivery_date,
-  //       NULLIF(BTRIM(invoice_and_dispatch->>'actual_dispatch_date'), '') AS actual_delivery_date,
-  //       NULLIF(BTRIM(vehicle_arrangement->>'actual_deliver_date'), '') IS NULL AS is_pending
-  //     FROM public.sales_orders
-  //     WHERE delivery_date IS NOT NULL
-  //       AND delivery_date::date <> $3::date
-  //       AND LOWER(BTRIM(COALESCE(rod_size, ''))) <> 'dross'
-  //       AND COALESCE(BTRIM(dispatch_info->>'dispatch_type'), '') <> 'Order Cancel'
-  //       AND (
-  //         (delivery_date::date BETWEEN $1::date AND $2::date)
-  //         OR
-  //         (
-  //           delivery_date::date < $1::date
-  //           AND (
-  //             NULLIF(BTRIM(invoice_and_dispatch->>'actual_dispatch_date'), '') IS NULL
-  //             OR (
-  //               NULLIF(BTRIM(invoice_and_dispatch->>'actual_dispatch_date'), '') IS NOT NULL
-  //               AND (
-  //                 CASE
-  //                   WHEN LENGTH(BTRIM(invoice_and_dispatch->>'actual_dispatch_date')) <= 10
-  //                     THEN (invoice_and_dispatch->>'actual_dispatch_date')::date
-  //                   ELSE ((invoice_and_dispatch->>'actual_dispatch_date')::timestamp AT TIME ZONE 'UTC' AT TIME ZONE 'Asia/Kolkata')::date
-  //                 END
-  //               ) BETWEEN $1::date AND $2::date
-  //             )
-  //           )
-  //         )
-  //       )
-  //     ORDER BY delivery_date::date, id;
-  //   `;
-
-  //     const { rows } = await pool.query(query, [currentWeekStart, currentWeekEnd, todayIst]);
-
-  //     const orderDetails = [];
-
-  //     const pushOrderDetail = (row, originalPlanDate = null) => {
-  //       orderDetails.push({
-  //         order_id: row.order_id,
-  //         order_no: row.order_no,
-  //         client_name: row.client_name,
-  //         created_at: row.created_at,
-  //         planned_delivery_date: row.planned_delivery_date,
-  //         actual_delivery_date: row.actual_delivery_date || null,
-  //         ...(originalPlanDate && {
-  //           is_carry_forward: true,
-  //           original_plan_date: originalPlanDate,
-  //         }),
-  //       });
-  //     };
-
-  //     for (const row of rows) {
-  //       const targetDate = getPlannedDeliveryTargetDate(row.planned_delivery_date, WORK_CONFIG);
-  //       const plannedDate = targetDate ? getISTComponents(targetDate)?.dateString : null;
-
-  //       if (!plannedDate || plannedDate === todayIst) continue;
-
-  //       pushOrderDetail(row);
-
-  //       if (!row.is_pending) continue;
-
-  //       const originalWeekStart = getWeekStart(plannedDate);
-  //       if (!originalWeekStart || originalWeekStart >= currentWeekStart) continue;
-
-  //       for (
-  //         let week = addDays(originalWeekStart, 7);
-  //         week <= currentWeekStart;
-  //         week = addDays(week, 7)
-  //       ) {
-  //         const carryDate = addDays(week, 3);
-  //         if (carryDate !== todayIst) {
-  //           pushOrderDetail(row, plannedDate);
-  //         }
-  //       }
-  //     }
-
-  //     return orderDetails;
-  //   } catch (error) {
-  //     console.error("Error loading Total Dispatch plan by date:", error);
-  //     throw error;
-  //   }
-  // }
-
   // async getCrmKpiTotalDispatchPlanByDate(startDate = null, endDate = null) {
   //   const addDays = (dateString, days) => {
   //     const date = new Date(`${dateString}T00:00:00Z`);
@@ -9816,18 +8843,18 @@ class O2dService {
 
   //   try {
   //     const { weekStart: currentWeekStart } = getCurrentKpiWeekDates();
-  //     const todayIst = getISTComponents(new Date().toISOString())?.dateString;
 
   //     const parsedStart = normalizeDateOnly(startDate);
   //     const parsedEnd = normalizeDateOnly(endDate);
 
-  //     // Anchor on startDate (or endDate if only endDate is passed), defaulting to current KPI week
   //     const anchorDate = parsedStart || parsedEnd || currentWeekStart;
   //     const targetWeekStart = getWeekStart(anchorDate) || currentWeekStart;
   //     const targetWeekEnd =
   //       parsedEnd && getWeekStart(parsedEnd) === targetWeekStart
   //         ? parsedEnd
   //         : addDays(targetWeekStart, 6);
+
+  //     const isViewingCurrentWeek = targetWeekStart === currentWeekStart;
 
   //     const query = `
   //       SELECT
@@ -9837,10 +8864,10 @@ class O2dService {
   //         created_at,
   //         delivery_date::date::text AS planned_delivery_date,
   //         NULLIF(BTRIM(invoice_and_dispatch->>'actual_dispatch_date'), '') AS actual_delivery_date,
-  //         NULLIF(BTRIM(vehicle_arrangement->>'actual_deliver_date'), '') IS NULL AS is_pending
+  //         NULLIF(BTRIM(vehicle_arrangement->>'actual_deliver_date'), '') IS NULL AS is_pending,
+  //         COALESCE((dispatch_info->>'partial_dispatch')::boolean, false) AS is_partial_dispatch
   //       FROM public.sales_orders
   //       WHERE delivery_date IS NOT NULL
-  //         AND delivery_date::date <> $3::date
   //         AND LOWER(BTRIM(COALESCE(rod_size, ''))) <> 'dross'
   //         AND COALESCE(BTRIM(dispatch_info->>'dispatch_type'), '') <> 'Order Cancel'
   //         AND (
@@ -9866,11 +8893,16 @@ class O2dService {
   //       ORDER BY delivery_date::date, id;
   //     `;
 
-  //     const { rows } = await pool.query(query, [targetWeekStart, targetWeekEnd, todayIst]);
+  //     const { rows } = await pool.query(query, [targetWeekStart, targetWeekEnd]);
 
   //     const orderDetails = [];
+  //     const seenOrderIds = new Set();
 
   //     const pushOrderDetail = (row, originalPlanDate = null) => {
+  //       const key = String(row.order_id);
+  //       if (seenOrderIds.has(key)) return;
+  //       seenOrderIds.add(key);
+
   //       orderDetails.push({
   //         order_id: row.order_id,
   //         order_no: row.order_no,
@@ -9878,6 +8910,7 @@ class O2dService {
   //         created_at: row.created_at,
   //         planned_delivery_date: row.planned_delivery_date,
   //         actual_delivery_date: row.actual_delivery_date || null,
+  //         ...(row.is_partial_dispatch && { is_partial_dispatch: true }),
   //         ...(originalPlanDate && {
   //           is_carry_forward: true,
   //           original_plan_date: originalPlanDate,
@@ -9889,25 +8922,24 @@ class O2dService {
   //       const targetDate = getPlannedDeliveryTargetDate(row.planned_delivery_date, WORK_CONFIG);
   //       const plannedDate = targetDate ? getISTComponents(targetDate)?.dateString : null;
 
-  //       if (!plannedDate || plannedDate === todayIst) continue;
-
-  //       pushOrderDetail(row);
-
-  //       if (!row.is_pending) continue;
+  //       if (!plannedDate) continue;
 
   //       const originalWeekStart = getWeekStart(plannedDate);
-  //       if (!originalWeekStart || originalWeekStart >= targetWeekStart) continue;
+  //       const isInCurrentWeek =
+  //         Boolean(originalWeekStart) && originalWeekStart === currentWeekStart;
 
-  //       for (
-  //         let week = addDays(originalWeekStart, 7);
-  //         week <= targetWeekStart;
-  //         week = addDays(week, 7)
-  //       ) {
-  //         const carryDate = addDays(week, 3);
-  //         if (carryDate !== todayIst) {
-  //           pushOrderDetail(row, plannedDate);
-  //         }
+  //       // Include partial dispatch child orders when in the current week
+  //       if (row.is_partial_dispatch && !isInCurrentWeek) {
+  //         continue;
   //       }
+
+  //       const shouldCarryForward =
+  //         isViewingCurrentWeek &&
+  //         Boolean(row.is_pending) &&
+  //         Boolean(originalWeekStart) &&
+  //         originalWeekStart < currentWeekStart;
+
+  //       pushOrderDetail(row, shouldCarryForward ? plannedDate : null);
   //     }
 
   //     return orderDetails;
@@ -9975,7 +9007,10 @@ class O2dService {
             (
               delivery_date::date < $1::date
               AND (
-                NULLIF(BTRIM(invoice_and_dispatch->>'actual_dispatch_date'), '') IS NULL
+                (
+                  $3::boolean = true
+                  AND NULLIF(BTRIM(invoice_and_dispatch->>'actual_dispatch_date'), '') IS NULL
+                )
                 OR (
                   NULLIF(BTRIM(invoice_and_dispatch->>'actual_dispatch_date'), '') IS NOT NULL
                   AND (
@@ -9992,7 +9027,11 @@ class O2dService {
         ORDER BY delivery_date::date, id;
       `;
 
-      const { rows } = await pool.query(query, [targetWeekStart, targetWeekEnd]);
+      const { rows } = await pool.query(query, [
+        targetWeekStart,
+        targetWeekEnd,
+        isViewingCurrentWeek,
+      ]);
 
       const orderDetails = [];
       const seenOrderIds = new Set();
@@ -10024,13 +9063,9 @@ class O2dService {
         if (!plannedDate) continue;
 
         const originalWeekStart = getWeekStart(plannedDate);
-        const isInCurrentWeek =
-          Boolean(originalWeekStart) && originalWeekStart === currentWeekStart;
+        const isInTargetWeek = Boolean(originalWeekStart) && originalWeekStart === targetWeekStart;
 
-        // Include partial dispatch child orders when in the current week
-        if (row.is_partial_dispatch && !isInCurrentWeek) {
-          continue;
-        }
+        if (row.is_partial_dispatch && !isInTargetWeek) continue;
 
         const shouldCarryForward =
           isViewingCurrentWeek &&
@@ -10047,144 +9082,6 @@ class O2dService {
       throw error;
     }
   }
-
-  // Getting Total Dispatch plan by date with carry forward logic but excluding current date orders
-  // async getCrmKpiTotalDispatchPlanByDate(startDate = null, endDate = null) {
-  //   const addDays = (dateString, days) => {
-  //     const date = new Date(`${dateString}T00:00:00Z`);
-  //     date.setUTCDate(date.getUTCDate() + days);
-  //     return date.toISOString().slice(0, 10);
-  //   };
-
-  //   const getWeekStart = (dateString) => {
-  //     const parts = getISTComponents(dateString);
-  //     if (!parts) return null;
-
-  //     const date = new Date(Date.UTC(parts.year, parts.month, parts.day));
-  //     date.setUTCDate(date.getUTCDate() - ((date.getUTCDay() + 6) % 7));
-  //     return date.toISOString().slice(0, 10);
-  //   };
-
-  //   const normalizeDateOnly = (value) => {
-  //     if (!value) return null;
-  //     const str = String(value).trim();
-  //     if (/^\d{4}-\d{2}-\d{2}$/.test(str)) return str;
-  //     return getISTComponents(str)?.dateString || null;
-  //   };
-
-  //   try {
-  //     const { weekStart: currentWeekStart } = getCurrentKpiWeekDates();
-  //     const todayIst = getISTComponents(new Date().toISOString())?.dateString;
-
-  //     const parsedStart = normalizeDateOnly(startDate);
-  //     const parsedEnd = normalizeDateOnly(endDate);
-
-  //     const anchorDate = parsedStart || parsedEnd || currentWeekStart;
-  //     const targetWeekStart = getWeekStart(anchorDate) || currentWeekStart;
-  //     const targetWeekEnd =
-  //       parsedEnd && getWeekStart(parsedEnd) === targetWeekStart
-  //         ? parsedEnd
-  //         : addDays(targetWeekStart, 6);
-
-  //     const isViewingCurrentWeek = targetWeekStart === currentWeekStart;
-
-  //     const query = `
-  //       SELECT
-  //         id AS order_id,
-  //         sale_order_generation->'sale_order_details'->>'orderno' AS order_no,
-  //         client_name,
-  //         created_at,
-  //         delivery_date::date::text AS planned_delivery_date,
-  //         NULLIF(BTRIM(invoice_and_dispatch->>'actual_dispatch_date'), '') AS actual_delivery_date,
-  //         NULLIF(BTRIM(vehicle_arrangement->>'actual_deliver_date'), '') IS NULL AS is_pending,
-  //         COALESCE((dispatch_info->>'partial_dispatch')::boolean, false) AS is_partial_dispatch
-  //       FROM public.sales_orders
-  //       WHERE delivery_date IS NOT NULL
-  //         AND (
-  //           delivery_date::date <> $3::date
-  //           OR NULLIF(BTRIM(invoice_and_dispatch->>'actual_dispatch_date'), '') IS NOT NULL
-  //         )
-  //         AND LOWER(BTRIM(COALESCE(rod_size, ''))) <> 'dross'
-  //         AND COALESCE(BTRIM(dispatch_info->>'dispatch_type'), '') <> 'Order Cancel'
-  //         AND (
-  //           (delivery_date::date BETWEEN $1::date AND $2::date)
-  //           OR
-  //           (
-  //             delivery_date::date < $1::date
-  //             AND (
-  //               NULLIF(BTRIM(invoice_and_dispatch->>'actual_dispatch_date'), '') IS NULL
-  //               OR (
-  //                 NULLIF(BTRIM(invoice_and_dispatch->>'actual_dispatch_date'), '') IS NOT NULL
-  //                 AND (
-  //                   CASE
-  //                     WHEN LENGTH(BTRIM(invoice_and_dispatch->>'actual_dispatch_date')) <= 10
-  //                       THEN (invoice_and_dispatch->>'actual_dispatch_date')::date
-  //                     ELSE ((invoice_and_dispatch->>'actual_dispatch_date')::timestamp AT TIME ZONE 'UTC' AT TIME ZONE 'Asia/Kolkata')::date
-  //                   END
-  //                 ) BETWEEN $1::date AND $2::date
-  //               )
-  //             )
-  //           )
-  //         )
-  //       ORDER BY delivery_date::date, id;
-  //     `;
-
-  //     const { rows } = await pool.query(query, [targetWeekStart, targetWeekEnd, todayIst]);
-
-  //     const orderDetails = [];
-  //     const seenOrderIds = new Set();
-
-  //     const pushOrderDetail = (row, originalPlanDate = null) => {
-  //       const key = String(row.order_id);
-  //       if (seenOrderIds.has(key)) return;
-  //       seenOrderIds.add(key);
-
-  //       orderDetails.push({
-  //         order_id: row.order_id,
-  //         order_no: row.order_no,
-  //         client_name: row.client_name,
-  //         created_at: row.created_at,
-  //         planned_delivery_date: row.planned_delivery_date,
-  //         actual_delivery_date: row.actual_delivery_date || null,
-  //         ...(row.is_partial_dispatch && { is_partial_dispatch: true }),
-  //         ...(originalPlanDate && {
-  //           is_carry_forward: true,
-  //           original_plan_date: originalPlanDate,
-  //         }),
-  //       });
-  //     };
-
-  //     for (const row of rows) {
-  //       const targetDate = getPlannedDeliveryTargetDate(row.planned_delivery_date, WORK_CONFIG);
-  //       const plannedDate = targetDate ? getISTComponents(targetDate)?.dateString : null;
-
-  //       if (!plannedDate) continue;
-  //       if (plannedDate === todayIst && !row.actual_delivery_date) continue;
-
-  //       const originalWeekStart = getWeekStart(plannedDate);
-  //       const isInCurrentWeek =
-  //         Boolean(originalWeekStart) && originalWeekStart === currentWeekStart;
-
-  //       // Include partial dispatch child orders when in the current week
-  //       if (row.is_partial_dispatch && !isInCurrentWeek) {
-  //         continue;
-  //       }
-
-  //       const shouldCarryForward =
-  //         isViewingCurrentWeek &&
-  //         Boolean(row.is_pending) &&
-  //         Boolean(originalWeekStart) &&
-  //         originalWeekStart < currentWeekStart;
-
-  //       pushOrderDetail(row, shouldCarryForward ? plannedDate : null);
-  //     }
-
-  //     return orderDetails;
-  //   } catch (error) {
-  //     console.error("Error loading Total Dispatch plan by date:", error);
-  //     throw error;
-  //   }
-  // }
 
   async getClientWeeklyDashboard({ weekStart, category }) {
     try {

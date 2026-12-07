@@ -672,7 +672,9 @@ class O2dController {
         });
       }
 
-      const data = await o2dService.getCrmKpiTotalDispatchActualByDate();
+      // const data = await o2dService.getCrmKpiTotalDispatchActualByDate();
+      const { startDate = null, endDate = null } = req.query;
+      const data = await o2dService.getCrmKpiTotalDispatchActualByDate(startDate, endDate);
 
       return res.status(200).json({
         status: "success",
@@ -696,7 +698,9 @@ class O2dController {
         });
       }
 
-      const data = await o2dService.getCrmKpiTotalPaymentCollectionPlanByDate();
+      // const data = await o2dService.getCrmKpiTotalPaymentCollectionPlanByDate();
+      const { startDate = null, endDate = null } = req.query;
+      const data = await o2dService.getCrmKpiTotalPaymentCollectionPlanByDate(startDate, endDate);
 
       return res.status(200).json({
         status: "success",
