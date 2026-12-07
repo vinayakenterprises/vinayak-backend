@@ -2,6 +2,7 @@ import { Router } from "express";
 import { authMiddleware } from "../middlewares/auth.middleware.js";
 import purchaseController from "../controllers/purchase.controller.js";
 import multer from "multer";
+import { documentUpload } from "../middlewares/upload.middleware.js";
 const upload = multer({
   storage: multer.memoryStorage(),
   limits: { fileSize: 25 * 1024 * 1024 }, // 25 MB limit
@@ -27,6 +28,12 @@ router.post(
 );
 
 router.post("/material-receipts-from-tally", purchaseController.receiveMaterialReceiptsFromTally);
+
+router.post(
+  "/get-credit-debit-note-from-tally",
+  documentUpload,
+  purchaseController.receivePurchaseCreditDebitNoteFromTally
+);
 
 router.post(
   "/completed-po-from-tally",

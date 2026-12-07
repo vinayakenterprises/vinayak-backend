@@ -480,6 +480,133 @@ class PurchaseService {
     }
   };
 
+  receivePurchaseCreditDebitNoteFromTally = async ({
+    documentType,
+    creditDebitNoteNumber,
+    creditDebitNoteAmount,
+    creditDebitNoteQuantity,
+    originalInvoiceNumber,
+    buyerName,
+    pdfFile,
+  }) => {
+    const client = await pool.connect();
+
+    try {
+      await client.query("BEGIN");
+
+      const matchingReceipt = await client.query(
+        `SELECT mr.id, mr.purchase_id
+         FROM public.material_received_information mr
+         JOIN public.purchases p ON p.id = mr.purchase_id
+         JOIN public.vendors_data vd ON vd.id = p.vendor_id
+         WHERE LOWER(BTRIM(vd.vendor_name)) = LOWER(BTRIM($1))
+           AND (
+             BTRIM(COALESCE(mr.invoice_no::text, '')) = BTRIM($2)
+             OR BTRIM(COALESCE(
+               mr.purchase_details_tally->'receiving_details'->>'supplierInvoiceNo',
+               ''
+             )) = BTRIM($2)
+           )
+         ORDER BY mr.id DESC
+         LIMIT 1
+         FOR UPDATE OF mr`,
+        [buyerName, originalInvoiceNumber]
+      );
+
+      if (matchingReceipt.rows.length === 0) {
+        throw new BadRequestError(
+          `This purchase receiving does not exist in DB for vendor "${buyerName}" and invoice "${originalInvoiceNumber}".`
+        );
+      }
+
+      const duplicateNote = await client.query(
+        `SELECT EXISTS (
+           SELECT 1
+           FROM public.material_received_information mr
+           JOIN public.purchases p ON p.id = mr.purchase_id
+           JOIN public.vendors_data vd ON vd.id = p.vendor_id
+           WHERE LOWER(BTRIM(vd.vendor_name)) = LOWER(BTRIM($1))
+             AND (
+               BTRIM(COALESCE(mr.invoice_no::text, '')) = BTRIM($2)
+               OR BTRIM(COALESCE(
+                 mr.purchase_details_tally->'receiving_details'->>'supplierInvoiceNo',
+                 ''
+               )) = BTRIM($2)
+             )
+             AND COALESCE(
+               mr.purchase_details_tally
+                 ->'cn_dn_details'
+                 ->'cn_dn_details_from_tally'
+                 ->>'credit_debit_note_number',
+               mr.purchase_details_tally
+                 ->'cn_dn_details_from_tally'
+                 ->>'credit_debit_note_number'
+             ) = $3
+         ) AS note_exists`,
+        [buyerName, originalInvoiceNumber, creditDebitNoteNumber]
+      );
+
+      if (duplicateNote.rows[0].note_exists) {
+        throw new BadRequestError("Data already exists in DB for this credit/debit note.");
+      }
+
+      const { id: mrId, purchase_id: crn } = matchingReceipt.rows[0];
+      const companyName = process.env.COMPANY_NAME || "default-company";
+      const noteType = String(documentType || "").trim();
+      const isCreditNote =
+        /credit/i.test(noteType) || /^cn\b/i.test(noteType) || /^c\/n\b/i.test(noteType);
+      const noteFolder = isCreditNote ? "CN_document" : "DN_document";
+      const s3Path = `${companyName}/purchase-orders/${crn}/${mrId}/${noteFolder}`;
+      const pdfUrl = await uploadFileToS3(pdfFile, s3Path);
+      console.log("Purchase CN/DN PDF uploaded to S3:", pdfUrl);
+
+      const details = {
+        document_type: documentType,
+        credit_debit_note_number: creditDebitNoteNumber,
+        credit_debit_note_amount: creditDebitNoteAmount,
+        credit_debit_note_quantity: creditDebitNoteQuantity,
+        original_invoice_number: originalInvoiceNumber,
+        buyer_name: buyerName,
+      };
+      const issuedAt = new Date().toISOString();
+
+      const updateResult = await client.query(
+        `UPDATE public.material_received_information
+         SET purchase_details_tally =
+           (
+             (CASE
+               WHEN jsonb_typeof(purchase_details_tally) = 'object'
+                 THEN purchase_details_tally
+               ELSE '{}'::jsonb
+             END)
+             - 'cn_dn_details_from_tally'
+             - 'cn_dn_document_url'
+             - 'cn_or_dn_issue_status'
+             - 'cn_or_dn_issue_timestamp'
+           ) || jsonb_build_object(
+             'cn_dn_details', jsonb_build_object(
+               'cn_dn_details_from_tally', $1::jsonb,
+               'cn_dn_document_url', $2::text,
+               'cn_or_dn_issue_status', TRUE,
+               'cn_or_dn_issue_timestamp', $3::text
+             )
+           )
+         WHERE id = $4
+         RETURNING id, purchase_id, invoice_no`,
+        [JSON.stringify(details), pdfUrl, issuedAt, mrId]
+      );
+
+      await client.query("COMMIT");
+      return updateResult.rows[0];
+    } catch (err) {
+      await client.query("ROLLBACK");
+      console.error("Error saving purchase CN/DN details from Tally:", err.message);
+      throw err;
+    } finally {
+      client.release();
+    }
+  };
+
   getCompletePOCreationFromTallyData = async ({ page = 1, pageSize = 10, search = "" }) => {
     try {
       const offset = (page - 1) * pageSize;
