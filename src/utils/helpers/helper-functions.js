@@ -1089,3 +1089,24 @@ export const sendNotificationToPurchaseExecutive = async (order_id, message, mes
     console.log("error while sending notification to purchase executive: ", error);
   }
 };
+
+export const sendNotificationToPurchaseProcessCoordinator = async (message, messageId) => {
+  try {
+    const { rows } = await pool.query(
+      `SELECT id FROM users
+       WHERE role = $1 AND department = $2
+       LIMIT 1`,
+      ["Purchase Process Coordinator", "Purchase"]
+    );
+
+    if (!rows[0]?.id) {
+      throw new Error("No Purchase Process Coordinator user was found.");
+    }
+
+    const coordinatorId = rows[0].id;
+    const notification = await createNotification(coordinatorId, message, messageId);
+    emitToUser(coordinatorId, "new_notification", notification);
+  } catch (error) {
+    console.error("Could not notify Purchase Process Coordinator:", error);
+  }
+};
