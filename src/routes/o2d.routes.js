@@ -472,4 +472,6 @@ router.put("/upsert-weekly-followup-column", o2dController.upsertWeeklyFollowupC
 
 router.post("/save-crm-kpi-monthly-values", authMiddleware, o2dController.saveCrmKpiMonthlyValues);
 
+router.get("/sales-orders-summary", o2dController.getSalesOrdersSummary);
+
 export default router;
