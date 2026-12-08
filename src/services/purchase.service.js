@@ -1943,21 +1943,21 @@ class PurchaseService {
       if (search && search.trim() !== "") {
         values.push(`%${search.trim()}%`);
         searchCondition = `
-        AND (
-          last_m.id::TEXT ILIKE $1
-          OR last_m.po_id::TEXT ILIKE $1
-          OR last_m.invoice_no ILIKE $1
-          OR last_m.material ILIKE $1
-          OR last_m.purity ILIKE $1
-          OR last_m.purchase_type ILIKE $1
-          OR last_m.purchased_by ILIKE $1
-          OR last_m.remarks ILIKE $1
-          OR last_m.vendor_name ILIKE $1
-          OR last_m.purchase_details_tally->'receiving_details'->>'voucherNumber' ILIKE $1
-          OR last_m.purchase_details_tally->'receiving_details'->>'CRN' ILIKE $1
-          OR last_m.purchase_details_tally->'receiving_details'->>'vendorName' ILIKE $1
-          OR last_m.purchase_details_tally->'receiving_details'->>'itemName' ILIKE $1
-          OR last_m.purchase_details_tally->'receiving_details'->>'supplierInvoiceNo' ILIKE $1
+        WHERE (
+          r.id::TEXT ILIKE $1
+          OR r.po_id::TEXT ILIKE $1
+          OR r.invoice_no ILIKE $1
+          OR r.material ILIKE $1
+          OR r.purity ILIKE $1
+          OR r.purchase_type ILIKE $1
+          OR r.purchased_by ILIKE $1
+          OR r.remarks ILIKE $1
+          OR r.vendor_name ILIKE $1
+          OR r.purchase_details_tally->'receiving_details'->>'voucherNumber' ILIKE $1
+          OR r.purchase_details_tally->'receiving_details'->>'CRN' ILIKE $1
+          OR r.purchase_details_tally->'receiving_details'->>'vendorName' ILIKE $1
+          OR r.purchase_details_tally->'receiving_details'->>'itemName' ILIKE $1
+          OR r.purchase_details_tally->'receiving_details'->>'supplierInvoiceNo' ILIKE $1
         )
       `;
       }
@@ -1968,9 +1968,9 @@ class PurchaseService {
       dataValues.push(offset);
       const offsetParam = dataValues.length;
 
-      const queryWithCte = `
-      WITH latest_entry_per_po AS (
-        SELECT DISTINCT ON (m.purchase_id)
+      const query = `
+      WITH received_entries AS (
+        SELECT
           m.id,
           m.id AS receiving_id,
           m.purchase_id,
@@ -2011,69 +2011,27 @@ class PurchaseService {
         FROM public.material_received_information m
         JOIN public.purchases p ON m.purchase_id = p.id
         LEFT JOIN public.vendors_data vd ON p.vendor_id = vd.id
-        ORDER BY m.purchase_id, m.id DESC
-      ),
-
-      filtered_last_partial AS (
-        SELECT *
-        FROM latest_entry_per_po last_m
-        WHERE last_m.status = 'Partial'
-          AND last_m.order_status IS DISTINCT FROM 'Complete'
-          ${searchCondition}
+        WHERE m.material_received_actual_date IS NOT NULL
       )
 
       SELECT
-        f.*,
-        COUNT(*) OVER()::INTEGER AS total_items,
-
-        -- Existing entries on this PO
-        COALESCE(
-          (
-            SELECT json_agg(
-              json_build_object(
-                'id', m2.id,
-                'purchase_id', m2.purchase_id,
-                'rate', m2.rate,
-                'status', m2.status,
-                'dispatched_quantity', m2.dispatched_quantity,
-                'material_received_qty_mt', m2.material_received_qty_mt,
-                'material_recieved_qty', m2.material_received_qty_mt,
-                'balance', m2.balance,
-                'material_received_planned_date', m2.material_received_planned_date,
-                'material_received_actual_date', m2.material_received_actual_date,
-                'geo_tagged_images', m2.geo_tagged_images,
-                'documents', m2.documents,
-                'invoice_no', m2.invoice_no,
-                'purchase_details_tally', m2.purchase_details_tally,
-                'created_at', m2.created_at
-              ) ORDER BY m2.id ASC
-            )
-            FROM public.material_received_information m2
-            WHERE m2.purchase_id = f.purchase_id
-          ),
-          '[]'::json
-        ) AS material_received_entries
-
-      FROM filtered_last_partial f
-
+        r.*,
+        COUNT(*) OVER()::INTEGER AS total_items
+      FROM received_entries r
+      ${searchCondition}
       ORDER BY
-        f.material_received_actual_date DESC NULLS LAST,
-        f.id DESC
-
+        r.material_received_actual_date DESC,
+        r.id DESC
       LIMIT $${limitParam}
       OFFSET $${offsetParam}
     `;
 
-      const dataResult = await pool.query(queryWithCte, dataValues);
+      const dataResult = await pool.query(query, dataValues);
 
       const totalItems = dataResult.rows.length > 0 ? dataResult.rows[0].total_items : 0;
-
       const rows = dataResult.rows.map(({ total_items, ...rest }) => rest);
 
-      return {
-        rows,
-        totalItems,
-      };
+      return { rows, totalItems };
     } catch (err) {
       console.error("Error in getReceivingHistoryData service:", err.message);
       throw err;
