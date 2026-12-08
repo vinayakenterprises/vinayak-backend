@@ -143,4 +143,24 @@ router.post(
   purchaseController.getReceivingHistoryData
 );
 
+// 5. Replacement orders - save Vendor Dispatch / In-house Receiving proofs into
+// material_received_information.replacement_material_information (one section per call)
+router.post(
+  "/add-replacement-material-entry",
+  authMiddleware,
+  upload.fields([
+    // section = dispatch_info
+    { name: "client_invoice", maxCount: 1 },
+    { name: "dispatch_kanta_parchi", maxCount: 1 },
+    { name: "loaded_vehicle_image", maxCount: 1 },
+    { name: "driver_photo", maxCount: 1 },
+    // section = inhouse_replacement_info
+    { name: "inhouse_kanta_parchi", maxCount: 1 },
+    { name: "inhouse_driver_photo", maxCount: 1 },
+    { name: "inhouse_vehicle_photos", maxCount: 10 },
+    { name: "inhouse_unloading_photos", maxCount: 10 },
+  ]),
+  purchaseController.addReplacementMaterialEntry
+);
+
 export default router;
