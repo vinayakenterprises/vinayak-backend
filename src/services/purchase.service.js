@@ -1683,6 +1683,11 @@ class PurchaseService {
           OR p.purchased_by ILIKE $1
           OR p.remarks ILIKE $1
           OR vd.vendor_name ILIKE $1
+          OR m.purchase_details_tally->'receiving_details'->>'voucherNumber' ILIKE $1
+          OR m.purchase_details_tally->'receiving_details'->>'CRN' ILIKE $1
+          OR m.purchase_details_tally->'receiving_details'->>'vendorName' ILIKE $1
+          OR m.purchase_details_tally->'receiving_details'->>'itemName' ILIKE $1
+          OR m.purchase_details_tally->'receiving_details'->>'supplierInvoiceNo' ILIKE $1
         )
       `;
       }
@@ -1727,6 +1732,7 @@ class PurchaseService {
         m.geo_tagged_images->>'driver_photo_url' AS driver_photo_url,
         m.documents,
         m.invoice_no,
+        m.purchase_details_tally,
         m.created_at,
         -- Purchase Order Information
         p.id AS po_id,
@@ -1762,6 +1768,7 @@ class PurchaseService {
                 'geo_tagged_images', m2.geo_tagged_images,
                 'documents', m2.documents,
                 'invoice_no', m2.invoice_no,
+                'purchase_details_tally', m2.purchase_details_tally,
                 'created_at', m2.created_at
               ) ORDER BY m2.created_at ASC
             )
@@ -1946,6 +1953,11 @@ class PurchaseService {
           OR last_m.purchased_by ILIKE $1
           OR last_m.remarks ILIKE $1
           OR last_m.vendor_name ILIKE $1
+          OR last_m.purchase_details_tally->'receiving_details'->>'voucherNumber' ILIKE $1
+          OR last_m.purchase_details_tally->'receiving_details'->>'CRN' ILIKE $1
+          OR last_m.purchase_details_tally->'receiving_details'->>'vendorName' ILIKE $1
+          OR last_m.purchase_details_tally->'receiving_details'->>'itemName' ILIKE $1
+          OR last_m.purchase_details_tally->'receiving_details'->>'supplierInvoiceNo' ILIKE $1
         )
       `;
       }
@@ -1975,6 +1987,7 @@ class PurchaseService {
           m.geo_tagged_images->>'driver_photo_url' AS driver_photo_url,
           m.documents,
           m.invoice_no,
+          m.purchase_details_tally,
           m.created_at,
 
           -- Purchase Order Information
@@ -2031,6 +2044,7 @@ class PurchaseService {
                 'geo_tagged_images', m2.geo_tagged_images,
                 'documents', m2.documents,
                 'invoice_no', m2.invoice_no,
+                'purchase_details_tally', m2.purchase_details_tally,
                 'created_at', m2.created_at
               ) ORDER BY m2.id ASC
             )
