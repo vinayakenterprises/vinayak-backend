@@ -2589,16 +2589,25 @@ class O2dService {
               balance,
               invoice_url
           ) 
-          VALUES (
-              $1,                   
-              $2,            
-              $3, 
-              $4, 
-              0,
-              $5
-          )`;
+          SELECT $1, $2, $3, $4, 0, $5
+          WHERE NULLIF(BTRIM($3::text), '') IS NULL
+            OR NOT EXISTS (
+              SELECT 1
+              FROM public.overdue_summary_report existing
+              WHERE NULLIF(BTRIM(existing.invoice_no::text), '') IS NOT NULL
+                AND LOWER(BTRIM(existing.invoice_no::text)) = LOWER(BTRIM($3::text))
+            )`;
 
-          await pool.query(insertQuery, [orderId, invoiceDate, invoiceNo, clientName, invoiceUrl]);
+          const insertResult = await pool.query(insertQuery, [
+            orderId,
+            invoiceDate,
+            invoiceNo,
+            clientName,
+            invoiceUrl,
+          ]);
+          if (insertResult.rowCount === 0) {
+            console.log(`Skipping overdue insertion; invoice ${invoiceNo} already exists.`);
+          }
         }
 
         currentDispatchInfo.invoices = [...currentDispatchInfo.invoices, ...invoices];
@@ -5153,24 +5162,41 @@ class O2dService {
 
   async getOverdueReportData(id, userId) {
     try {
-      const query = `SELECT
-          osr.*,
-          ci.complaint_status,
-          ci.updated_at,
-          so.receiving_details ->> 'completion_timestamp' AS receiving_completion_timestamp
-      FROM overdue_summary_report osr
-      LEFT JOIN complaint_info ci
-          ON osr.sale_order_id = ci.sale_order_id
-      LEFT JOIN sales_orders so
-          ON osr.sale_order_id = so.id
-      WHERE osr.is_deleted = false
-          AND osr.is_collected = false
-          AND LOWER(BTRIM(COALESCE(so.dispatch_type, ''))) <> 'advance'
-          AND (
+      const query = `
+        SELECT *
+        FROM (
+          SELECT DISTINCT ON (
+            COALESCE(
+              NULLIF(LOWER(BTRIM(osr.invoice_no::text)), ''),
+              'row:' || osr.id::text
+            )
+          )
+            osr.*,
+            ci.complaint_status,
+            ci.updated_at,
+            so.receiving_details ->> 'completion_timestamp' AS receiving_completion_timestamp
+          FROM overdue_summary_report osr
+          LEFT JOIN complaint_info ci
+            ON osr.sale_order_id = ci.sale_order_id
+          LEFT JOIN sales_orders so
+            ON osr.sale_order_id = so.id
+          WHERE osr.is_deleted = false
+            AND osr.is_collected = false
+            AND LOWER(BTRIM(COALESCE(so.dispatch_type, ''))) <> 'advance'
+            AND (
               ci.sale_order_id IS NULL
               OR ci.complaint_status = 'Closed'
-          )
-      ORDER BY osr.id DESC;`;
+            )
+          ORDER BY
+            COALESCE(
+              NULLIF(LOWER(BTRIM(osr.invoice_no::text)), ''),
+              'row:' || osr.id::text
+            ),
+            osr.id DESC,
+            ci.updated_at DESC NULLS LAST
+        ) AS latest_invoice_rows
+        ORDER BY latest_invoice_rows.id DESC;
+      `;
 
       const { rows } = await pool.query(query, []);
 
@@ -7467,36 +7493,37 @@ class O2dService {
               const invoiceNo = invoices[0].invoice || null;
               const invoiceUrl = invoices[0].invoice_url || null;
 
-              // 2. Check if the record already exists for this sale_order_id
-              const checkDuplicateQuery = `SELECT 1 FROM public.overdue_summary_report WHERE sale_order_id = $1 LIMIT 1`;
-              const duplicateCheckResult = await pool.query(checkDuplicateQuery, [id]);
+              // Insert only if this invoice is not already tracked for any order.
+              const insertOverdueQuery = `
+                INSERT INTO public.overdue_summary_report (
+                  sale_order_id,
+                  invoice_date,
+                  invoice_no,
+                  client_name,
+                  balance,
+                  invoice_url
+                )
+                SELECT $1, $2, $3, $4, $5, $6
+                WHERE NULLIF(BTRIM($3::text), '') IS NULL
+                  OR NOT EXISTS (
+                    SELECT 1
+                    FROM public.overdue_summary_report existing
+                    WHERE NULLIF(BTRIM(existing.invoice_no::text), '') IS NOT NULL
+                      AND LOWER(BTRIM(existing.invoice_no::text)) = LOWER(BTRIM($3::text))
+                  )
+              `;
 
-              if (duplicateCheckResult.rows.length > 0) {
-                console.log(
-                  `Overdue summary report already exists for Order ID: ${id}. Skipping insertion.`
-                );
+              const insertResult = await pool.query(insertOverdueQuery, [
+                id,
+                actualDispatchDate,
+                invoiceNo,
+                clientName,
+                totalInvoiceAmount,
+                invoiceUrl,
+              ]);
+              if (insertResult.rowCount === 0) {
+                console.log(`Skipping overdue insertion; invoice ${invoiceNo} already exists.`);
               } else {
-                // 3. Insert into overdue_summary_report if not already present
-                const insertOverdueQuery = `
-                  INSERT INTO public.overdue_summary_report (
-                    sale_order_id, 
-                    invoice_date, 
-                    invoice_no, 
-                    client_name,
-                    balance,
-                    invoice_url
-                  ) 
-                  VALUES ($1, $2, $3, $4, $5, $6)
-                `;
-
-                await pool.query(insertOverdueQuery, [
-                  id,
-                  actualDispatchDate,
-                  invoiceNo,
-                  clientName,
-                  totalInvoiceAmount,
-                  invoiceUrl,
-                ]);
                 console.log(
                   `Successfully inserted into overdue_summary_report for Order ID: ${id}`
                 );
