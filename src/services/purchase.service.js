@@ -4,6 +4,7 @@ import {
   addWorkingHours,
   sendNotificationToAccountsTeam,
   sendNotificationToPurchaseExecutive,
+  sendNotificationToPurchaseProcessCoordinator,
 } from "../utils/helpers/helper-functions.js";
 import uploadFileToS3 from "../utils/helpers/uploadSOToS3.js";
 import { BadRequestError } from "../errors/customErrors.js";
@@ -319,11 +320,25 @@ class PurchaseService {
 
         const vendorName = vendorResult.rows[0]?.vendor_name || "Unknown Vendor";
 
-        await sendNotificationToPurchaseExecutive(
-          crn,
-          `PO Completed | #${crn} | ${vendorName}`,
-          "po_generation_completed"
-        );
+        // await sendNotificationToPurchaseExecutive(
+        //   crn,
+        //   `PO Completed | #${crn} | ${vendorName}`,
+        //   "po_generation_completed"
+        // );
+
+        const quantity = result.rows[0].quantity;
+        const quantityText =
+          quantity == null ? "N/A" : `${Number(quantity).toLocaleString("en-IN")} MT`;
+
+        const notificationMessage = `PO Completed | #${crn} | ${vendorName} | ${quantityText}`;
+
+        await Promise.all([
+          sendNotificationToPurchaseExecutive(crn, notificationMessage, "po_generation_completed"),
+          sendNotificationToPurchaseProcessCoordinator(
+            notificationMessage,
+            "po_generation_completed"
+          ),
+        ]);
 
         return {
           statusCode: HTTP_STATUS.CREATED,
