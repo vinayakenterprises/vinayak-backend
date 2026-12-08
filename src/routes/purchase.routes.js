@@ -127,6 +127,12 @@ router.post(
 router.post(
   "/add-material-receive-entry",
   authMiddleware,
+  upload.fields([
+    { name: "inhouse_kanta_parchi", maxCount: 1 },
+    { name: "inhouse_vehicle_photos", maxCount: 10 },
+    { name: "inhouse_driver_photo", maxCount: 1 },
+    { name: "inhouse_unloading_photos", maxCount: 10 },
+  ]),
   purchaseController.addMaterialReceiveEntry
 );
 

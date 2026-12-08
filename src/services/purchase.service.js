@@ -1801,13 +1801,14 @@ class PurchaseService {
     rate,
     balance,
     status,
+    receiving_proofs,
   }) => {
     const client = await pool.connect();
     try {
       await client.query("BEGIN");
 
       const existingRes = await client.query(
-        `SELECT id, purchase_id, status FROM public.material_received_information WHERE id = $1 FOR UPDATE`,
+        `SELECT id, purchase_id, status, documents FROM public.material_received_information WHERE id = $1 FOR UPDATE`,
         [receivingId]
       );
       if (existingRes.rows.length === 0) {
@@ -1825,6 +1826,23 @@ class PurchaseService {
         throw new Error(`Entry #${receivingId} does not belong to PO #${resolvedPurchaseId}`);
       }
 
+      let existingDocs = existingRow.documents || {};
+      if (typeof existingDocs === "string") {
+        try {
+          existingDocs = JSON.parse(existingDocs);
+        } catch {
+          existingDocs = {};
+        }
+      }
+      if (!existingDocs || typeof existingDocs !== "object" || Array.isArray(existingDocs)) {
+        existingDocs = {};
+      }
+
+      const updatedDocuments = {
+        ...existingDocs,
+        receiving_proofs: receiving_proofs || null,
+      };
+
       const parsedQty = parseFloat(material_received_qty);
       const parsedRate = parseFloat(rate);
       const parsedBalance = parseFloat(balance) || 0;
@@ -1838,8 +1856,9 @@ class PurchaseService {
         material_received_qty_mt = $3,
         balance = $4,
         material_received_planned_date = COALESCE($5::timestamptz, material_received_planned_date),
-        material_received_actual_date = COALESCE($6::timestamptz, CURRENT_TIMESTAMP)
-      WHERE id = $7
+        material_received_actual_date = COALESCE($6::timestamptz, CURRENT_TIMESTAMP),
+        documents = $7
+      WHERE id = $8
       RETURNING *
     `;
 
@@ -1850,6 +1869,7 @@ class PurchaseService {
         parsedBalance,
         material_receive_date_planned || null,
         material_receive_date_actual || null,
+        JSON.stringify(updatedDocuments),
         receivingId,
       ]);
 
