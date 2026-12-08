@@ -1906,6 +1906,145 @@ class PurchaseService {
       client.release();
     }
   };
+
+  getReceivingHistoryData = async ({ page = 1, pageSize = 10, search = "" }) => {
+    try {
+      const offset = (page - 1) * pageSize;
+      const values = [];
+      let searchCondition = "";
+
+      if (search && search.trim() !== "") {
+        values.push(`%${search.trim()}%`);
+        searchCondition = `
+        AND (
+          last_m.id::TEXT ILIKE $1
+          OR last_m.po_id::TEXT ILIKE $1
+          OR last_m.invoice_no ILIKE $1
+          OR last_m.material ILIKE $1
+          OR last_m.purity ILIKE $1
+          OR last_m.purchase_type ILIKE $1
+          OR last_m.purchased_by ILIKE $1
+          OR last_m.remarks ILIKE $1
+          OR last_m.vendor_name ILIKE $1
+        )
+      `;
+      }
+
+      const dataValues = [...values];
+      dataValues.push(pageSize);
+      const limitParam = dataValues.length;
+      dataValues.push(offset);
+      const offsetParam = dataValues.length;
+
+      const queryWithCte = `
+      WITH latest_entry_per_po AS (
+        SELECT DISTINCT ON (m.purchase_id)
+          m.id,
+          m.id AS receiving_id,
+          m.purchase_id,
+          m.rate,
+          m.status,
+          m.dispatched_quantity,
+          m.material_received_qty_mt,
+          m.balance,
+          m.material_received_planned_date,
+          m.material_received_actual_date,
+          m.geo_tagged_images,
+          m.geo_tagged_images->>'kanta_parchi_url' AS kanta_parchi_url,
+          m.geo_tagged_images->>'loaded_vehicle_image_url' AS loaded_vehicle_image_url,
+          m.geo_tagged_images->>'driver_photo_url' AS driver_photo_url,
+          m.documents,
+          m.invoice_no,
+          m.created_at,
+
+          -- Purchase Order Information
+          p.id AS po_id,
+          p.purchase_type,
+          p.material,
+          p.purity,
+          p.quantity AS po_quantity,
+          p.rate AS po_rate,
+          p.purchased_by,
+          p.remarks,
+          p.order_status,
+          p.material_receive_date,
+          p.payment_terms,
+          p.accounts_info,
+
+          -- Vendor Information
+          COALESCE(vd.vendor_name, 'N/A') AS vendor_name,
+          vd.id AS vendor_id
+
+        FROM public.material_received_information m
+        JOIN public.purchases p ON m.purchase_id = p.id
+        LEFT JOIN public.vendors_data vd ON p.vendor_id = vd.id
+        ORDER BY m.purchase_id, m.id DESC
+      ),
+
+      filtered_last_partial AS (
+        SELECT *
+        FROM latest_entry_per_po last_m
+        WHERE last_m.status = 'Partial'
+          AND last_m.order_status IS DISTINCT FROM 'Complete'
+          ${searchCondition}
+      )
+
+      SELECT
+        f.*,
+        COUNT(*) OVER()::INTEGER AS total_items,
+
+        -- Existing entries on this PO
+        COALESCE(
+          (
+            SELECT json_agg(
+              json_build_object(
+                'id', m2.id,
+                'purchase_id', m2.purchase_id,
+                'rate', m2.rate,
+                'status', m2.status,
+                'dispatched_quantity', m2.dispatched_quantity,
+                'material_received_qty_mt', m2.material_received_qty_mt,
+                'material_recieved_qty', m2.material_received_qty_mt,
+                'balance', m2.balance,
+                'material_received_planned_date', m2.material_received_planned_date,
+                'material_received_actual_date', m2.material_received_actual_date,
+                'geo_tagged_images', m2.geo_tagged_images,
+                'documents', m2.documents,
+                'invoice_no', m2.invoice_no,
+                'created_at', m2.created_at
+              ) ORDER BY m2.id ASC
+            )
+            FROM public.material_received_information m2
+            WHERE m2.purchase_id = f.purchase_id
+          ),
+          '[]'::json
+        ) AS material_received_entries
+
+      FROM filtered_last_partial f
+
+      ORDER BY
+        f.material_received_actual_date DESC NULLS LAST,
+        f.id DESC
+
+      LIMIT $${limitParam}
+      OFFSET $${offsetParam}
+    `;
+
+      const dataResult = await pool.query(queryWithCte, dataValues);
+
+      const totalItems = dataResult.rows.length > 0 ? dataResult.rows[0].total_items : 0;
+
+      const rows = dataResult.rows.map(({ total_items, ...rest }) => rest);
+
+      return {
+        rows,
+        totalItems,
+      };
+    } catch (err) {
+      console.error("Error in getReceivingHistoryData service:", err.message);
+      throw err;
+    }
+  };
 }
 
 export default new PurchaseService();
