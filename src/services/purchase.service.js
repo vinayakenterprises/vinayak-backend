@@ -7,7 +7,7 @@ import {
   sendNotificationToPurchaseProcessCoordinator,
 } from "../utils/helpers/helper-functions.js";
 import uploadFileToS3 from "../utils/helpers/uploadSOToS3.js";
-import { BadRequestError } from "../errors/customErrors.js";
+import { BadRequestError, NotFoundError } from "../errors/customErrors.js";
 
 class PurchaseService {
   // Fetch vendors list (id and vendor_name)
@@ -1234,13 +1234,19 @@ class PurchaseService {
           parseFloat(parentRow.material_received_qty_mt) ||
           0;
 
-        // Calculate planned date = parent.created_at + 4 working days (4 * 9 = 36 working hours)
-        const baseCreatedAt = parentRow.created_at || new Date();
-        const plannedDate = addWorkingHours(baseCreatedAt, 36);
+        // Planned date chosen by the Coordinator at inspection (IST date, YYYY-MM-DD).
+        // Stored as-is in quality_information, and as end of that day IST in the
+        // material_received_planned_date column (drives "Planned"/"Late" on other screens).
+        // Fallback for callers that don't send one: parent.created_at + 36 working hours.
+        const chosenPlannedDate = not_okay_details.replacement_planned_date || null;
+        const plannedDate = chosenPlannedDate
+          ? `${chosenPlannedDate}T23:59:59+05:30`
+          : addWorkingHours(parentRow.created_at || new Date(), 36);
 
         const childQualityInfo = {
           parent_mrid: resolvedReceivingId,
           replacement_type: not_okay_details.replacement_type || "Partial",
+          replacement_planned_date: chosenPlannedDate,
           status: null,
         };
 
@@ -1264,7 +1270,7 @@ class PurchaseService {
           "Replacement",
           replacedQty,
           0,
-          plannedDate, // created_at + 36 working hours (skips Sundays, non-working hours & holidays)
+          plannedDate, // chosen date (end of day IST), or created_at + 36 working hours as fallback
           JSON.stringify(childQualityInfo),
         ]);
 
@@ -1360,12 +1366,54 @@ class PurchaseService {
         m.material_received_actual_date,
         m.quality_information,
         m.quality_information->>'parent_mrid' AS parent_mrid,
+        m.replacement_material_information,
         v.vendor_name,
         v.id AS vendor_id,
         p.material,
         p.purity,
         p.purchase_type,
-        p.order_status
+        p.order_status,
+        -- PO context for the view modal cards
+        p.quantity AS po_quantity,
+        p.purchased_by,
+        p.payment_terms,
+        p.material_receive_date,
+        p.accounts_info,
+        p.accounts_info->'po_information_from_tally'->>'orderno' AS po_order_no,
+        p.accounts_info->'po_information_from_tally'->>'pdf_url' AS po_pdf_url,
+        -- Original (non-replacement) receipts of this PO, same shape as other PPC queries
+        COALESCE(
+          (
+            SELECT json_agg(
+              json_build_object(
+                'id', e.id,
+                'purchase_id', e.purchase_id,
+                'rate', e.rate,
+                'status', e.status,
+                'material_received_qty_mt', e.material_received_qty_mt,
+                'material_recieved_qty', e.material_received_qty_mt,
+                'balance', e.balance,
+                'material_received_planned_date', e.material_received_planned_date,
+                'material_receive_date_planned', e.material_received_planned_date,
+                'material_received_actual_date', e.material_received_actual_date,
+                'material_receive_date_actual', e.material_received_actual_date,
+                'kanta_parchi_url', e.geo_tagged_images->>'kanta_parchi_url',
+                'loaded_vehicle_image_url', e.geo_tagged_images->>'loaded_vehicle_image_url',
+                'driver_photo_url', e.geo_tagged_images->>'driver_photo_url',
+                'geo_tagged_images', e.geo_tagged_images,
+                'quality_information', e.quality_information,
+                'created_at', e.created_at,
+                'dispatched_quantity', e.dispatched_quantity,
+                'invoice_no', e.invoice_no,
+                'documents', e.documents
+              ) ORDER BY e.created_at ASC
+            )
+            FROM public.material_received_information e
+            WHERE e.purchase_id = m.purchase_id
+              AND e.status IS DISTINCT FROM 'Replacement'
+          ),
+          '[]'::json
+        ) AS material_received_entries
       FROM public.material_received_information m
       LEFT JOIN public.purchases p ON m.purchase_id = p.id
       LEFT JOIN public.vendors_data v ON p.vendor_id = v.id
@@ -1402,12 +1450,54 @@ class PurchaseService {
         m.material_received_actual_date,
         m.quality_information,
         m.quality_information->>'parent_mrid' AS parent_mrid,
+        m.replacement_material_information,
         v.vendor_name,
         v.id AS vendor_id,
         p.material,
         p.purity,
         p.purchase_type,
-        p.order_status
+        p.order_status,
+        -- PO context for the view modal cards
+        p.quantity AS po_quantity,
+        p.purchased_by,
+        p.payment_terms,
+        p.material_receive_date,
+        p.accounts_info,
+        p.accounts_info->'po_information_from_tally'->>'orderno' AS po_order_no,
+        p.accounts_info->'po_information_from_tally'->>'pdf_url' AS po_pdf_url,
+        -- Original (non-replacement) receipts of this PO, same shape as other PPC queries
+        COALESCE(
+          (
+            SELECT json_agg(
+              json_build_object(
+                'id', e.id,
+                'purchase_id', e.purchase_id,
+                'rate', e.rate,
+                'status', e.status,
+                'material_received_qty_mt', e.material_received_qty_mt,
+                'material_recieved_qty', e.material_received_qty_mt,
+                'balance', e.balance,
+                'material_received_planned_date', e.material_received_planned_date,
+                'material_receive_date_planned', e.material_received_planned_date,
+                'material_received_actual_date', e.material_received_actual_date,
+                'material_receive_date_actual', e.material_received_actual_date,
+                'kanta_parchi_url', e.geo_tagged_images->>'kanta_parchi_url',
+                'loaded_vehicle_image_url', e.geo_tagged_images->>'loaded_vehicle_image_url',
+                'driver_photo_url', e.geo_tagged_images->>'driver_photo_url',
+                'geo_tagged_images', e.geo_tagged_images,
+                'quality_information', e.quality_information,
+                'created_at', e.created_at,
+                'dispatched_quantity', e.dispatched_quantity,
+                'invoice_no', e.invoice_no,
+                'documents', e.documents
+              ) ORDER BY e.created_at ASC
+            )
+            FROM public.material_received_information e
+            WHERE e.purchase_id = m.purchase_id
+              AND e.status IS DISTINCT FROM 'Replacement'
+          ),
+          '[]'::json
+        ) AS material_received_entries
       FROM public.material_received_information m
       LEFT JOIN public.purchases p ON m.purchase_id = p.id
       LEFT JOIN public.vendors_data v ON p.vendor_id = v.id
@@ -2035,6 +2125,93 @@ class PurchaseService {
     } catch (err) {
       console.error("Error in getReceivingHistoryData service:", err.message);
       throw err;
+    }
+  };
+
+  // Replacement orders - merge one section into replacement_material_information.
+  // Only that JSON column is written; status, quantities, dates and other columns stay untouched.
+  addReplacementMaterialEntry = async ({ receivingId, section, payload, user }) => {
+    const client = await pool.connect();
+    try {
+      await client.query("BEGIN");
+
+      // Lock the row so two saves on the same replacement can't overwrite each other
+      const { rows } = await client.query(
+        `
+        SELECT
+          id,
+          status,
+          material_received_qty_mt,
+          replacement_material_information,
+          quality_information->>'replacement_planned_date' AS chosen_planned_date,
+          to_char(material_received_planned_date AT TIME ZONE 'Asia/Kolkata', 'YYYY-MM-DD')
+            AS column_planned_date_ist
+        FROM public.material_received_information
+        WHERE id = $1
+        FOR UPDATE
+      `,
+        [receivingId]
+      );
+
+      const row = rows[0];
+      if (!row) {
+        throw new NotFoundError(`Replacement entry #${receivingId} not found`);
+      }
+      if (String(row.status || "").toLowerCase() !== "replacement") {
+        throw new BadRequestError(`Entry #${receivingId} is not a replacement order`);
+      }
+
+      const existing =
+        row.replacement_material_information &&
+        typeof row.replacement_material_information === "object"
+          ? row.replacement_material_information
+          : {};
+
+      // Planned date always comes from the row, never the request: the date chosen at
+      // quality inspection, or (older replacements) the column as an IST date.
+      const sectionData = {
+        ...payload,
+        material_receive_date_planned: row.chosen_planned_date || row.column_planned_date_ist || null,
+        submitted_by: user?.id ?? null,
+        submitted_by_name: user?.username ?? null,
+        submitted_at: new Date().toISOString(),
+      };
+
+      if (section === "inhouse_replacement_info") {
+        if (!existing.dispatch_info) {
+          throw new BadRequestError(
+            "Save the Vendor Dispatch information before In-house Receiving"
+          );
+        }
+
+        // Balance = replacement quantity - received quantity (never below 0)
+        const replacementQty = parseFloat(row.material_received_qty_mt) || 0;
+        const balance = Math.max(0, replacementQty - (payload.material_received_qty || 0));
+        sectionData.balance = Number(balance.toFixed(2));
+      }
+
+      const { rows: updatedRows } = await client.query(
+        `
+        UPDATE public.material_received_information
+        SET replacement_material_information =
+            COALESCE(replacement_material_information, '{}'::jsonb)
+            || jsonb_build_object($2::text, $3::jsonb)
+        WHERE id = $1
+        RETURNING *
+      `,
+        [receivingId, section, JSON.stringify(sectionData)]
+      );
+
+      await client.query("COMMIT");
+
+      const updated = updatedRows[0];
+      return { ...updated, receiving_id: updated.id };
+    } catch (err) {
+      await client.query("ROLLBACK");
+      console.error("Error in addReplacementMaterialEntry service:", err.message);
+      throw err;
+    } finally {
+      client.release();
     }
   };
 }

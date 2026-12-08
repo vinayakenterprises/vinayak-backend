@@ -384,6 +384,7 @@ class PurchaseController {
         replacement_raised,
         replacement_type,
         replaced_quantity_mt,
+        replacement_planned_date,
       } = req.body;
 
       if (!status || !["Okay", "Not Okay"].includes(status)) {
@@ -391,6 +392,43 @@ class PurchaseController {
           status: "error",
           message: "Valid status ('Okay' or 'Not Okay') is required",
         });
+      }
+
+      const isReplacementRequested =
+        status === "Not Okay" &&
+        (replacement_raised === true ||
+          replacement_raised === "true" ||
+          replacement_raised === 1 ||
+          replacement_raised === "1");
+
+      // Replacement planned date is chosen by the Coordinator at inspection: an IST
+      // calendar date (YYYY-MM-DD) that is today or later.
+      let replacementPlannedDate = null;
+      if (isReplacementRequested) {
+        const value = String(replacement_planned_date || "").trim();
+        // Real calendar date only (rejects e.g. 2026-02-31, which Date would roll over)
+        const parsed = new Date(`${value}T00:00:00Z`);
+        const isValidDate =
+          /^\d{4}-\d{2}-\d{2}$/.test(value) &&
+          !Number.isNaN(parsed.getTime()) &&
+          parsed.toISOString().slice(0, 10) === value;
+
+        if (!value || !isValidDate) {
+          return res.status(HTTP_STATUS.BAD_REQUEST).json({
+            status: "error",
+            message: "Replacement planned date is required (YYYY-MM-DD)",
+          });
+        }
+
+        const todayIst = new Date().toLocaleDateString("en-CA", { timeZone: "Asia/Kolkata" });
+        if (value < todayIst) {
+          return res.status(HTTP_STATUS.BAD_REQUEST).json({
+            status: "error",
+            message: "Replacement planned date cannot be in the past",
+          });
+        }
+
+        replacementPlannedDate = value;
       }
 
       let quality_report_pdf = null;
@@ -423,6 +461,7 @@ class PurchaseController {
             isReplacementRaised && replaced_quantity_mt !== undefined && replaced_quantity_mt !== ""
               ? parseFloat(replaced_quantity_mt)
               : null,
+          replacement_planned_date: isReplacementRaised ? replacementPlannedDate : null,
         };
       }
 
@@ -938,6 +977,171 @@ class PurchaseController {
           hasNextPage: page * pageSize < totalItems,
           hasPreviousPage: page > 1,
         },
+      });
+    } catch (err) {
+      next(err);
+    }
+  };
+
+  // 5. Replacement orders - save one section (dispatch_info | inhouse_replacement_info)
+  // of replacement_material_information with its proofs uploaded to S3.
+  // The JSON is always built here from validated fields; any client-sent
+  // replacement_material_information is ignored so a stale copy can't overwrite saved data.
+  addReplacementMaterialEntry = async (req, res, next) => {
+    const badRequest = (message) =>
+      res.status(HTTP_STATUS.BAD_REQUEST).json({ status: "error", message });
+
+    try {
+      const receivingId = parseInt(req.body.receiving_id || req.body.id, 10);
+      if (!receivingId) {
+        return badRequest("receiving_id is required");
+      }
+
+      const section = req.body.section;
+      if (!["dispatch_info", "inhouse_replacement_info"].includes(section)) {
+        return badRequest("section must be 'dispatch_info' or 'inhouse_replacement_info'");
+      }
+
+      const parsedRate = parseFloat(req.body.rate);
+      if (!Number.isFinite(parsedRate) || parsedRate < 0) {
+        return badRequest("Valid rate (>= 0) is required");
+      }
+
+      // Planned date is not taken from the request; the service reads it from the row.
+      const files = req.files || {};
+      const companyName = process.env.COMPANY_NAME || "default-company";
+      const purchaseFolder = req.body.purchase_id
+        ? parseInt(req.body.purchase_id, 10) || "unknown-po"
+        : "unknown-po";
+      const basePath = `${companyName}/purchase-orders/${purchaseFolder}/replacement/${receivingId}`;
+
+      let payload;
+
+      if (section === "dispatch_info") {
+        const invoiceNumber = (req.body.invoice_number || "").trim();
+        if (!invoiceNumber) {
+          return badRequest("Invoice number is required");
+        }
+
+        const parsedDispatchedQty = parseFloat(req.body.dispatched_quantity);
+        if (!Number.isFinite(parsedDispatchedQty) || parsedDispatchedQty <= 0) {
+          return badRequest("Valid dispatched_quantity (> 0) is required");
+        }
+
+        const clientInvoiceFile = files.client_invoice?.[0];
+        const kantaParchiFile = files.dispatch_kanta_parchi?.[0];
+        const loadedVehicleFile = files.loaded_vehicle_image?.[0];
+        const driverPhotoFile = files.driver_photo?.[0];
+
+        if (!clientInvoiceFile || !kantaParchiFile || !loadedVehicleFile || !driverPhotoFile) {
+          return badRequest(
+            "Kanta Parchi, Loaded Vehicle Image, Driver Photo, and Client Invoice PDF are required"
+          );
+        }
+
+        if (
+          clientInvoiceFile.mimetype !== "application/pdf" &&
+          !clientInvoiceFile.originalname?.toLowerCase().endsWith(".pdf")
+        ) {
+          return badRequest("Client Invoice must be a PDF");
+        }
+
+        const [clientInvoiceUrl, kantaParchiUrl, loadedVehicleUrl, driverPhotoUrl] =
+          await Promise.all([
+            uploadFileToS3(clientInvoiceFile, `${basePath}/dispatch/client-invoice`),
+            uploadFileToS3(kantaParchiFile, `${basePath}/dispatch/kanta-parchi`),
+            uploadFileToS3(loadedVehicleFile, `${basePath}/dispatch/loaded-vehicle-image`),
+            uploadFileToS3(driverPhotoFile, `${basePath}/dispatch/driver-photo`),
+          ]);
+
+        payload = {
+          invoice_number: invoiceNumber,
+          dispatched_quantity: Number(parsedDispatchedQty.toFixed(2)),
+          rate: parsedRate,
+          proofs: {
+            client_invoice: clientInvoiceUrl,
+            kanta_parchi: kantaParchiUrl,
+            loaded_vehicle_image: loadedVehicleUrl,
+            driver_photo: driverPhotoUrl,
+          },
+        };
+      } else {
+        const actualDate = req.body.material_receive_date_actual;
+        if (!actualDate) {
+          return badRequest("material_receive_date_actual is required");
+        }
+
+        const parsedReceivedQty = parseFloat(req.body.material_received_qty);
+        if (!Number.isFinite(parsedReceivedQty) || parsedReceivedQty < 0) {
+          return badRequest("Valid material_received_qty (>= 0) is required");
+        }
+
+        const status = req.body.status || "Complete";
+        if (!["Partial", "Complete"].includes(status)) {
+          return badRequest("status must be 'Partial' or 'Complete'");
+        }
+
+        const inhouseKantaParchiFile = files.inhouse_kanta_parchi?.[0];
+        const inhouseDriverLicenseFile = files.inhouse_driver_photo?.[0];
+        const vehiclePhotoFiles = files.inhouse_vehicle_photos || [];
+        const unloadingPhotoFiles = files.inhouse_unloading_photos || [];
+
+        if (
+          !inhouseKantaParchiFile ||
+          !inhouseDriverLicenseFile ||
+          vehiclePhotoFiles.length === 0 ||
+          unloadingPhotoFiles.length === 0
+        ) {
+          return badRequest(
+            "Inhouse Kanta Parchi, Vehicle Inhouse Photos, Driver License, and Unloading Photos are required"
+          );
+        }
+
+        const [kantaParchiUrl, driverLicenseUrl, vehiclePhotoUrls, unloadingPhotoUrls] =
+          await Promise.all([
+            uploadFileToS3(inhouseKantaParchiFile, `${basePath}/inhouse/kanta-parchi`),
+            uploadFileToS3(inhouseDriverLicenseFile, `${basePath}/inhouse/driver-license`),
+            Promise.all(
+              vehiclePhotoFiles.map((file) =>
+                uploadFileToS3(file, `${basePath}/inhouse/vehicle-photos`)
+              )
+            ),
+            Promise.all(
+              unloadingPhotoFiles.map((file) =>
+                uploadFileToS3(file, `${basePath}/inhouse/unloading-photos`)
+              )
+            ),
+          ]);
+
+        // balance is calculated in the service against the replacement quantity
+        payload = {
+          material_receive_date_actual: actualDate,
+          material_received_qty: Number(parsedReceivedQty.toFixed(2)),
+          rate: parsedRate,
+          status,
+          proofs: {
+            inhouse_kanta_parchi: kantaParchiUrl,
+            inhouse_driver_license: driverLicenseUrl,
+            inhouse_vehicle_photos: vehiclePhotoUrls,
+            inhouse_unloading_photos: unloadingPhotoUrls,
+          },
+        };
+      }
+
+      const updatedRow = await purchaseService.addReplacementMaterialEntry({
+        receivingId,
+        section,
+        payload,
+        user: req.user,
+      });
+
+      return res.status(HTTP_STATUS.OK).json({
+        status: "success",
+        message:
+          section === "dispatch_info"
+            ? "Replacement dispatch info saved successfully"
+            : "Replacement in-house receiving saved successfully",
+        data: updatedRow,
       });
     } catch (err) {
       next(err);
