@@ -829,6 +829,67 @@ class PurchaseController {
         });
       }
 
+      const files = req.files || {};
+      const inhouseKantaParchiFile = files.inhouse_kanta_parchi?.[0];
+      const inhouseDriverLicenseFile = files.inhouse_driver_photo?.[0];
+      const inhouseVehiclePhotoFiles = files.inhouse_vehicle_photos || [];
+      const inhouseUnloadingPhotoFiles = files.inhouse_unloading_photos || [];
+
+      if (
+        !inhouseKantaParchiFile ||
+        !inhouseDriverLicenseFile ||
+        inhouseVehiclePhotoFiles.length === 0 ||
+        inhouseUnloadingPhotoFiles.length === 0
+      ) {
+        return res.status(HTTP_STATUS.BAD_REQUEST).json({
+          status: "error",
+          message:
+            "Inhouse Kanta Parchi, Vehicle Inhouse Photos, Driver License, and Unloading Photos are required",
+        });
+      }
+
+      const companyName = process.env.COMPANY_NAME || "default-company";
+      const poFolderId = purchaseId || `entry-${receivingId}`;
+
+      const [
+        inhouseKantaParchiUrl,
+        inhouseDriverLicenseUrl,
+        inhouseVehiclePhotoUrls,
+        inhouseUnloadingPhotoUrls,
+      ] = await Promise.all([
+        uploadFileToS3(
+          inhouseKantaParchiFile,
+          `${companyName}/purchase-orders/${poFolderId}/deo/inhouse-kanta-parchi`
+        ),
+        uploadFileToS3(
+          inhouseDriverLicenseFile,
+          `${companyName}/purchase-orders/${poFolderId}/deo/inhouse-driver-license`
+        ),
+        Promise.all(
+          inhouseVehiclePhotoFiles.map((file) =>
+            uploadFileToS3(
+              file,
+              `${companyName}/purchase-orders/${poFolderId}/deo/inhouse-vehicle-photos`
+            )
+          )
+        ),
+        Promise.all(
+          inhouseUnloadingPhotoFiles.map((file) =>
+            uploadFileToS3(
+              file,
+              `${companyName}/purchase-orders/${poFolderId}/deo/inhouse-unloading-photos`
+            )
+          )
+        ),
+      ]);
+
+      const receiving_proofs = {
+        inhouse_kanta_parchi: inhouseKantaParchiUrl,
+        inhouse_vehicle_photos: inhouseVehiclePhotoUrls,
+        inhouse_driver_photo: inhouseDriverLicenseUrl,
+        inhouse_unloading_photos: inhouseUnloadingPhotoUrls,
+      };
+
       const updatedPurchase = await purchaseService.addMaterialReceiveEntry({
         receivingId,
         purchaseId,
@@ -838,6 +899,7 @@ class PurchaseController {
         rate: parsedRate,
         balance: parsedBalance,
         status,
+        receiving_proofs,
         user: req.user,
       });
 
