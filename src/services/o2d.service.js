@@ -8316,7 +8316,7 @@ class O2dService {
               background-color: #f0fdf4;
               font-weight: 500;
             ">
-              ✓ No late documents for Invoice Executive (Gagan Sharma). All Invoices, Kanta Parchi, and Bilty uploaded or on schedule.
+              ✓ No late documents for Invoice Executive (Vikas Accountant). All Invoices, Kanta Parchi, and Bilty uploaded or on schedule.
             </td>
           </tr>
         `
