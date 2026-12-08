@@ -130,6 +130,71 @@ class PurchaseController {
     }
   };
 
+  receivePurchaseCreditDebitNoteFromTally = async (req, res, next) => {
+    try {
+      const {
+        document_type,
+        credit_debit_note_number,
+        credit_debit_note_amount,
+        credit_debit_note_quantity,
+        original_invoice_number,
+        buyer_name,
+      } = req.body || {};
+      const pdfFile = req.files?.["pdf-file"]?.[0];
+
+      console.log("Purchase CN/DN details received from Tally:", {
+        ...req.body,
+        pdfFile: pdfFile
+          ? {
+              originalname: pdfFile.originalname,
+              mimetype: pdfFile.mimetype,
+              size: pdfFile.size,
+            }
+          : null,
+      });
+
+      if (
+        !document_type ||
+        !credit_debit_note_number ||
+        !credit_debit_note_amount ||
+        !credit_debit_note_quantity ||
+        !original_invoice_number ||
+        !buyer_name
+      ) {
+        return res.status(HTTP_STATUS.BAD_REQUEST).json({
+          status: "fail",
+          message:
+            "Invalid payload: document_type, credit_debit_note_number, credit_debit_note_amount, credit_debit_note_quantity, original_invoice_number, and buyer_name are required.",
+        });
+      }
+
+      if (!pdfFile) {
+        return res.status(HTTP_STATUS.BAD_REQUEST).json({
+          status: "fail",
+          message: "PDF file is required.",
+        });
+      }
+
+      const result = await purchaseService.receivePurchaseCreditDebitNoteFromTally({
+        documentType: document_type,
+        creditDebitNoteNumber: credit_debit_note_number,
+        creditDebitNoteAmount: credit_debit_note_amount,
+        creditDebitNoteQuantity: credit_debit_note_quantity,
+        originalInvoiceNumber: original_invoice_number,
+        buyerName: buyer_name,
+        pdfFile,
+      });
+
+      return res.status(HTTP_STATUS.OK).json({
+        status: "success",
+        message: "Purchase credit/debit note details saved successfully.",
+        data: result,
+      });
+    } catch (err) {
+      next(err);
+    }
+  };
+
   getCompletePOCreationFromTallyData = async (req, res, next) => {
     try {
       const page = parseInt(req.body.page || req.query.page, 10) || 1;
