@@ -3113,6 +3113,51 @@ class O2dController {
       next(error);
     }
   };
+
+  getSalesOrdersSummary = async (req, res, next) => {
+    try {
+      const DEFAULT_PAGE_SIZE = 25;
+      const MIN_PAGE_SIZE = 25;
+      const MAX_PAGE_SIZE = 100;
+
+      const page = req.query.page === undefined ? 1 : Number(req.query.page);
+      const pageSize =
+        req.query.pageSize === undefined ? DEFAULT_PAGE_SIZE : Number(req.query.pageSize);
+
+      if (!Number.isInteger(page) || page < 1) {
+        return res.status(400).json({
+          status: "error",
+          message: "page must be a positive integer",
+        });
+      }
+
+      if (!Number.isInteger(pageSize) || pageSize < MIN_PAGE_SIZE || pageSize > MAX_PAGE_SIZE) {
+        return res.status(400).json({
+          status: "error",
+          message: `pageSize must be an integer between ${MIN_PAGE_SIZE} and ${MAX_PAGE_SIZE}`,
+        });
+      }
+
+      const { rows, total } = await o2dService.getSalesOrdersSummary({ page, pageSize });
+      const totalPages = Math.ceil(total / pageSize);
+
+      return res.status(200).json({
+        status: "success",
+        message: "Sales orders fetched successfully",
+        data: rows,
+        pagination: {
+          page,
+          pageSize,
+          total,
+          totalPages,
+          hasNextPage: page < totalPages,
+          hasPrevPage: page > 1,
+        },
+      });
+    } catch (error) {
+      next(error);
+    }
+  };
 }
 
 export default new O2dController();
