@@ -136,4 +136,11 @@ router.post(
   purchaseController.addMaterialReceiveEntry
 );
 
+// 4. NEW: Step 2 list - Fetch Material Receiving History
+router.post(
+  "/ppc-receiving-history-data",
+  authMiddleware,
+  purchaseController.getReceivingHistoryData
+);
+
 export default router;
