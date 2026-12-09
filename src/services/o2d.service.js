@@ -2639,7 +2639,13 @@ class O2dService {
     }
   }
 
-  async getInvoiceExecutiveCompletedData(userId, page = 1, requestedPageSize = 25, search = "") {
+  async getInvoiceExecutiveCompletedData(
+    userId,
+    page = 1,
+    requestedPageSize = 25,
+    search = "",
+    missingPdf = false
+  ) {
     try {
       const requestedPage = Number(page);
       const safePage = Number.isInteger(requestedPage) && requestedPage > 0 ? requestedPage : 1;
@@ -2650,24 +2656,48 @@ class O2dService {
           : 25;
       const offset = (safePage - 1) * pageSize;
       const searchTerm = String(search).trim();
-      const searchClause = searchTerm
-        ? " AND (client_name ILIKE $1 OR sales_person_name ILIKE $1)"
-        : "";
-      const filterValues = searchTerm ? [`%${searchTerm}%`] : [];
+      const filters = [];
+      const filterValues = [];
+      if (searchTerm) {
+        filterValues.push(`%${searchTerm}%`);
+        filters.push(
+          `(client_name ILIKE $${filterValues.length} OR sales_person_name ILIKE $${filterValues.length})`
+        );
+      }
+      if (String(missingPdf).toLowerCase() === "true") {
+        filters.push(`
+          (
+            EXISTS (
+              SELECT 1
+              FROM jsonb_array_elements(
+                CASE
+                  WHEN jsonb_typeof(invoice_and_dispatch->'invoices') = 'array'
+                    THEN invoice_and_dispatch->'invoices'
+                  ELSE '[]'::jsonb
+                END
+              ) AS invoice_entry(invoice_data)
+              WHERE NULLIF(BTRIM(invoice_entry.invoice_data->>'invoice_url'), '') IS NULL
+            )
+            OR NULLIF(BTRIM(vehicle_arrangement->>'bilty_url'), '') IS NULL
+            OR NULLIF(BTRIM(vehicle_arrangement->>'kanta_parchi_url'), '') IS NULL
+          )
+        `);
+      }
+      const filterClause = filters.length > 0 ? ` AND ${filters.join(" AND ")}` : "";
       const limitParameter = filterValues.length + 1;
-      const searchPredicate = searchTerm
-        ? "client_name ILIKE $1 OR sales_person_name ILIKE $1"
-        : "TRUE";
       const query = `
         SELECT * FROM public.sales_orders
         WHERE invoice_and_dispatch->>'invoice_completed_at' IS NOT NULL
-          ${searchClause}
+          ${filterClause}
         ORDER BY id DESC
         LIMIT $${limitParameter} OFFSET $${limitParameter + 1}
       `;
       const countQuery = `
         SELECT COUNT(*) AS total_count,
-          COUNT(*) FILTER (WHERE ${searchPredicate}) AS total_items
+          COUNT(*) FILTER (
+            WHERE invoice_and_dispatch->>'invoice_completed_at' IS NOT NULL
+              ${filterClause}
+          ) AS total_items
         FROM public.sales_orders
         WHERE invoice_and_dispatch->>'invoice_completed_at' IS NOT NULL
       `;
@@ -7866,7 +7896,11 @@ class O2dService {
     }
   }
 
-  async getInvoiceGenerationRequestData(userId, includeAllInvoiceExecutives = false) {
+  async getInvoiceGenerationRequestData(
+    userId,
+    includeAllInvoiceExecutives = false,
+    includeMissingDocuments = false
+  ) {
     try {
       const assignmentFilter = includeAllInvoiceExecutives
         ? `EXISTS (
@@ -7877,10 +7911,44 @@ class O2dService {
               AND invoice_user.department = 'Accounts'
           )`
         : "so.invoice_and_dispatch->>'assign_to' = $1";
+      const missingDocumentsFilter = includeMissingDocuments
+        ? `
+          OR EXISTS (
+            SELECT 1
+            FROM jsonb_array_elements(
+              CASE
+                WHEN jsonb_typeof(so.invoice_and_dispatch->'invoices') = 'array'
+                  THEN so.invoice_and_dispatch->'invoices'
+                ELSE '[]'::jsonb
+              END
+            ) AS invoice_entry(invoice_data)
+            WHERE NULLIF(BTRIM(invoice_entry.invoice_data->>'invoice_url'), '') IS NULL
+          )
+          OR (
+            NULLIF(BTRIM(so.invoice_and_dispatch->>'invoice_completed_at'), '') IS NOT NULL
+            AND NOT EXISTS (
+              SELECT 1
+              FROM jsonb_array_elements(
+                CASE
+                  WHEN jsonb_typeof(so.invoice_and_dispatch->'invoices') = 'array'
+                    THEN so.invoice_and_dispatch->'invoices'
+                  ELSE '[]'::jsonb
+                END
+              ) AS invoice_entry(invoice_data)
+              WHERE NULLIF(BTRIM(invoice_entry.invoice_data->>'invoice_url'), '') IS NOT NULL
+            )
+          )
+          OR NULLIF(BTRIM(so.vehicle_arrangement->>'bilty_url'), '') IS NULL
+          OR NULLIF(BTRIM(so.vehicle_arrangement->>'kanta_parchi_url'), '') IS NULL
+        `
+        : "";
       const query = `
       SELECT so.* FROM public.sales_orders so
       WHERE ${assignmentFilter}
-        AND so.invoice_and_dispatch->>'invoice_completed_at' IS NULL
+        AND (
+          NULLIF(BTRIM(so.invoice_and_dispatch->>'invoice_completed_at'), '') IS NULL
+          ${missingDocumentsFilter}
+        )
       ORDER BY so.id DESC
     `;
       const { rows } = await pool.query(query, includeAllInvoiceExecutives ? [] : [userId]);
@@ -8618,8 +8686,7 @@ class O2dService {
 
     try {
       const { weekStart: defaultWeekStart } = getCurrentKpiWeekDates();
-      const weekStart = startDate || defaultWeekStart;
-      const weekEnd = endDate || addDays(weekStart, 6);
+      const weekEnd = endDate || addDays(defaultWeekStart, 6);
 
       const query = `
         WITH normalized_orders AS (
@@ -8649,16 +8716,14 @@ class O2dService {
             AND LOWER(BTRIM(COALESCE(so.rod_size, ''))) <> 'dross'
             AND COALESCE(BTRIM(so.dispatch_info->>'dispatch_type'), '') <> 'Order Cancel'
         )
-        SELECT *
-        FROM normalized_orders
-        WHERE planned_delivery_date BETWEEN $1::date AND $2::date
-          AND actual_delivery_date BETWEEN $1::date AND $2::date
-          AND planned_delivery_date < actual_delivery_date
-        ORDER BY planned_delivery_date ASC, id ASC;
-      `;
+            SELECT *
+            FROM normalized_orders
+            WHERE actual_delivery_date <= $1::date
+              AND planned_delivery_date < actual_delivery_date
+            ORDER BY planned_delivery_date ASC, id ASC;
+          `;
 
-      const result = await pool.query(query, [weekStart, weekEnd]);
-
+      const result = await pool.query(query, [weekEnd]);
       return result.rows;
     } catch (error) {
       console.error("Error loading delayed dispatch data for this week:", error);
@@ -8765,9 +8830,10 @@ class O2dService {
     };
 
     try {
+      // startDate ab use nahi hoti: endDate tak ke saare delayed payments
+      // endDate na ho to is week ki end date (Sunday) default
       const { weekStart: defaultWeekStart } = getCurrentKpiWeekDates();
-      const weekStart = startDate || defaultWeekStart;
-      const weekEnd = endDate || addDays(weekStart, 6);
+      const weekEnd = endDate || addDays(defaultWeekStart, 6);
 
       const query = `
         WITH normalized_payments AS (
@@ -8801,13 +8867,12 @@ class O2dService {
         )
         SELECT *
         FROM normalized_payments
-        WHERE planned_payment_date::date BETWEEN $1::date AND $2::date
-          AND actual_payment_date::date BETWEEN $1::date AND $2::date
+        WHERE actual_payment_date::date <= $1::date
           AND planned_payment_date < actual_payment_date
         ORDER BY planned_payment_date ASC, id ASC;
       `;
 
-      const result = await pool.query(query, [weekStart, weekEnd]);
+      const result = await pool.query(query, [weekEnd]);
 
       return result.rows;
     } catch (error) {
@@ -8815,8 +8880,6 @@ class O2dService {
       throw error;
     }
   }
-
-  // jhjk
 
   async getCrmComplaintsDataThisWeek(startDate, endDate) {
     try {

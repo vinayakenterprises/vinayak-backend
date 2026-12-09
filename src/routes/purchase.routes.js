@@ -1,8 +1,10 @@
 import { Router } from "express";
 import { authMiddleware } from "../middlewares/auth.middleware.js";
 import purchaseController from "../controllers/purchase.controller.js";
+import purchaseAdminController from "../controllers/purchaseAdmin.controller.js";
 import multer from "multer";
 import { documentUpload } from "../middlewares/upload.middleware.js";
+import { DISPATCH_PROOF_FIELDS } from "../utils/helpers/dispatchProofs.js";
 const upload = multer({
   storage: multer.memoryStorage(),
   limits: { fileSize: 25 * 1024 * 1024 }, // 25 MB limit
@@ -107,12 +109,7 @@ router.post(
 router.post(
   "/add-vehicle-dispatch-entry",
   authMiddleware,
-  upload.fields([
-    { name: "kanta_parchi", maxCount: 1 },
-    { name: "loaded_vehicle_image", maxCount: 1 },
-    { name: "driver_photo", maxCount: 1 },
-    { name: "client_invoice", maxCount: 1 },
-  ]),
+  upload.fields(DISPATCH_PROOF_FIELDS),
   purchaseController.addVehicleDispatchEntry
 );
 
@@ -144,16 +141,14 @@ router.post(
 );
 
 // 5. Replacement orders - save Vendor Dispatch / In-house Receiving proofs into
-// material_received_information.replacement_material_information (one section per call)
+// material_received_information (one section per call): dispatch_info goes to
+// geo_tagged_images.dispatch_info, inhouse_replacement_info to replacement_material_information
 router.post(
   "/add-replacement-material-entry",
   authMiddleware,
   upload.fields([
-    // section = dispatch_info
-    { name: "client_invoice", maxCount: 1 },
-    { name: "dispatch_kanta_parchi", maxCount: 1 },
-    { name: "loaded_vehicle_image", maxCount: 1 },
-    { name: "driver_photo", maxCount: 1 },
+    // section = dispatch_info (same proofs as a normal vendor dispatch)
+    ...DISPATCH_PROOF_FIELDS,
     // section = inhouse_replacement_info
     { name: "inhouse_kanta_parchi", maxCount: 1 },
     { name: "inhouse_driver_photo", maxCount: 1 },
@@ -162,5 +157,15 @@ router.post(
   ]),
   purchaseController.addReplacementMaterialEntry
 );
+
+// Admin dashboard: read-only purchase reporting (Admin / MD only)
+const adminOnly = [authMiddleware, purchaseAdminController.requireAdmin];
+router.get("/admin/overview", ...adminOnly, purchaseAdminController.getOverview);
+router.get("/admin/purchase-orders", ...adminOnly, purchaseAdminController.getPurchaseOrders);
+router.get("/admin/material-receipts", ...adminOnly, purchaseAdminController.getMaterialReceipts);
+router.get("/admin/replacements", ...adminOnly, purchaseAdminController.getReplacements);
+router.get("/admin/tally-receipts", ...adminOnly, purchaseAdminController.getTallyReceipts);
+router.get("/admin/vendor-performance", ...adminOnly, purchaseAdminController.getVendorPerformance);
+router.get("/admin/tat-inputs", ...adminOnly, purchaseAdminController.getTatInputs);
 
 export default router;

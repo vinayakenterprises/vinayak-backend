@@ -514,12 +514,13 @@ class O2dController {
   getInvoiceExecutiveCompletedData = async (req, res, next) => {
     try {
       const userId = req.user?.id || null;
-      const { page, pageSize, search } = req.query;
+      const { page, pageSize, search, missingPdf } = req.query;
       const result = await o2dService.getInvoiceExecutiveCompletedData(
         userId,
         page,
         pageSize,
-        search
+        search,
+        missingPdf
       );
       return res.status(200).json({
         status: "success",
@@ -2211,16 +2212,27 @@ class O2dController {
 
   getInvoiceGenerationRequestData = async (req, res, next) => {
     try {
+      const includeMissingDocuments =
+        String(req.query.includeMissingDocuments || "").toLowerCase() === "true";
       let userId = req.user?.id || null;
+      const role = String(req.user?.role || "").trim().toLowerCase();
+      const department = String(req.user?.department || "").trim().toLowerCase();
+      const isAccountsSaleOrderExecutive =
+        role === "sale order executive" && department === "accounts";
+      const canViewAllInvoiceExecutiveTasks =
+        (role === "admin" && department === "admin") ||
+        (role === "md" && department === "management") ||
+        (role === "executive assistant" && department === "admin");
       const includeAllInvoiceExecutives =
-        String(req.user?.role || "").toLowerCase() === "sale order executive" &&
-        String(req.user?.department || "").toLowerCase() === "accounts";
+        isAccountsSaleOrderExecutive ||
+        (includeMissingDocuments && canViewAllInvoiceExecutiveTasks);
       if (!includeAllInvoiceExecutives && userId === 15) {
         userId = 10;
       }
       const order = await o2dService.getInvoiceGenerationRequestData(
         userId,
-        includeAllInvoiceExecutives
+        includeAllInvoiceExecutives,
+        includeMissingDocuments
       );
       return res.status(200).json({
         status: "success",
@@ -2487,9 +2499,16 @@ class O2dController {
   getAssignedDeliveryAndWeightByCRM = async (req, res, next) => {
     try {
       const userId = req.user?.id || null;
-      const isAdmin =
-        req.user?.role?.toLowerCase() === "admin" &&
-        req.user?.department?.toLowerCase() === "admin";
+      // const isAdmin =
+      //   req.user?.role?.toLowerCase() === "admin" &&
+      //   req.user?.department?.toLowerCase() === "admin";
+      const role = req.user?.role?.trim().toLowerCase();
+      const department = req.user?.department?.trim().toLowerCase();
+
+      const canViewAll =
+        (role === "admin" && department === "admin") ||
+        (role === "executive assistant" && department === "admin") ||
+        (role === "md" && department === "management");
       const { page, pageSize, search, deliveryStatus, settlement } = req.query;
       const result = await o2dService.getAssignedDeliveryAndWeightByCRM(
         userId,
@@ -2498,7 +2517,8 @@ class O2dController {
         search,
         deliveryStatus,
         settlement,
-        isAdmin
+        // isAdmin
+        canViewAll
       );
       return res.status(200).json({
         status: "success",
