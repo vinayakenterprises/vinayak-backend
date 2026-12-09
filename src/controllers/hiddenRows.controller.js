@@ -1,4 +1,4 @@
-import { ALLOWED_TABLES, getHiddenRows, updateHiddenRows } from "../services/hiddenrows.service.js";
+import { ALLOWED_TABLES, getHiddenRows, updateHiddenRows } from "../services/hiddenRows.service.js";
 
 export const getHiddenRowsController = (req, res) => {
   try {
