@@ -787,9 +787,7 @@ class PurchaseService {
                 'material_receive_date_planned', m.material_received_planned_date,
                 'material_received_actual_date', m.material_received_actual_date,
                 'material_receive_date_actual', m.material_received_actual_date,
-                'kanta_parchi_url', m.geo_tagged_images->>'kanta_parchi_url',
-                'loaded_vehicle_image_url', m.geo_tagged_images->>'loaded_vehicle_image_url',
-                'driver_photo_url', m.geo_tagged_images->>'driver_photo_url',
+                'dispatch_info', m.geo_tagged_images->'dispatch_info',
                 'geo_tagged_images', m.geo_tagged_images,
                 'quality_information', m.quality_information,
                 'created_at', m.created_at,
@@ -898,9 +896,7 @@ class PurchaseService {
                 'material_receive_date_planned', m.material_received_planned_date,
                 'material_received_actual_date', m.material_received_actual_date,
                 'material_receive_date_actual', m.material_received_actual_date,
-                'kanta_parchi_url', m.geo_tagged_images->>'kanta_parchi_url',
-                'loaded_vehicle_image_url', m.geo_tagged_images->>'loaded_vehicle_image_url',
-                'driver_photo_url', m.geo_tagged_images->>'driver_photo_url',
+                'dispatch_info', m.geo_tagged_images->'dispatch_info',
                 'geo_tagged_images', m.geo_tagged_images,
                 'quality_information', m.quality_information,
                 'created_at', m.created_at
@@ -1006,9 +1002,7 @@ class PurchaseService {
         m.material_received_planned_date,
         m.material_received_actual_date,
         m.geo_tagged_images,
-        m.geo_tagged_images->>'kanta_parchi_url' AS kanta_parchi_url,
-        m.geo_tagged_images->>'loaded_vehicle_image_url' AS loaded_vehicle_image_url,
-        m.geo_tagged_images->>'driver_photo_url' AS driver_photo_url,
+        m.geo_tagged_images->'dispatch_info' AS dispatch_info,
         m.quality_information,
         m.created_at,
         -- Purchase Order Information
@@ -1129,9 +1123,7 @@ class PurchaseService {
         m.material_received_planned_date,
         m.material_received_actual_date,
         m.geo_tagged_images,
-        m.geo_tagged_images->>'kanta_parchi_url' AS kanta_parchi_url,
-        m.geo_tagged_images->>'loaded_vehicle_image_url' AS loaded_vehicle_image_url,
-        m.geo_tagged_images->>'driver_photo_url' AS driver_photo_url,
+        m.geo_tagged_images->'dispatch_info' AS dispatch_info,
         m.quality_information,
         m.created_at,
         -- Purchase Order Information
@@ -1428,9 +1420,7 @@ class PurchaseService {
                 'material_receive_date_planned', e.material_received_planned_date,
                 'material_received_actual_date', e.material_received_actual_date,
                 'material_receive_date_actual', e.material_received_actual_date,
-                'kanta_parchi_url', e.geo_tagged_images->>'kanta_parchi_url',
-                'loaded_vehicle_image_url', e.geo_tagged_images->>'loaded_vehicle_image_url',
-                'driver_photo_url', e.geo_tagged_images->>'driver_photo_url',
+                'dispatch_info', e.geo_tagged_images->'dispatch_info',
                 'geo_tagged_images', e.geo_tagged_images,
                 'quality_information', e.quality_information,
                 'created_at', e.created_at,
@@ -1512,9 +1502,7 @@ class PurchaseService {
                 'material_receive_date_planned', e.material_received_planned_date,
                 'material_received_actual_date', e.material_received_actual_date,
                 'material_receive_date_actual', e.material_received_actual_date,
-                'kanta_parchi_url', e.geo_tagged_images->>'kanta_parchi_url',
-                'loaded_vehicle_image_url', e.geo_tagged_images->>'loaded_vehicle_image_url',
-                'driver_photo_url', e.geo_tagged_images->>'driver_photo_url',
+                'dispatch_info', e.geo_tagged_images->'dispatch_info',
                 'geo_tagged_images', e.geo_tagged_images,
                 'quality_information', e.quality_information,
                 'created_at', e.created_at,
@@ -1665,14 +1653,12 @@ class PurchaseService {
   // 1. NEW: Step 1 - Insert Dispatched row (material_received_qty_mt and balance stay NULL)
   addVehicleDispatchEntry = async ({
     purchaseId,
-    kanta_parchi_url,
-    loaded_vehicle_image_url,
-    driver_photo_url,
-    documents,
+    proofs,
     material_receive_date_planned,
     dispatched_quantity,
     rate,
     invoice_number,
+    user,
   }) => {
     const client = await pool.connect();
     try {
@@ -1689,10 +1675,26 @@ class PurchaseService {
       }
       const purchase = getRes.rows[0];
 
+      const resolvedRate = Number.isFinite(parseFloat(rate))
+        ? parseFloat(rate)
+        : parseFloat(purchase.rate) || 0;
+
+      // Material receive TAT is planned on the date entered when the PO was created;
+      // the form's copy is only a fallback for POs without one
+      const plannedDate = purchase.material_receive_date || material_receive_date_planned || null;
+
+      // Same shape as a replacement dispatch: geo_tagged_images.dispatch_info
       const geo_tagged_images = {
-        kanta_parchi_url: kanta_parchi_url || null,
-        loaded_vehicle_image_url: loaded_vehicle_image_url || null,
-        driver_photo_url: driver_photo_url || null,
+        dispatch_info: {
+          invoice_number: invoice_number || null,
+          dispatched_quantity: Number(parseFloat(dispatched_quantity).toFixed(2)),
+          rate: resolvedRate,
+          material_receive_date_planned: plannedDate,
+          proofs,
+          submitted_by: user?.id ?? null,
+          submitted_by_name: user?.username ?? null,
+          submitted_at: new Date().toISOString(),
+        },
       };
 
       const insertQuery = `
@@ -1728,9 +1730,9 @@ class PurchaseService {
 
       const insertValues = [
         purchaseId,
-        parseFloat(rate) ?? parseFloat(purchase.rate) ?? 0,
+        resolvedRate,
         JSON.stringify(geo_tagged_images),
-        JSON.stringify(documents || {}),
+        JSON.stringify({}),
         parseFloat(dispatched_quantity),
         // Material receive TAT is planned on the date entered when the PO was created;
         // the form's copy is only a fallback for POs without one
@@ -1760,9 +1762,7 @@ class PurchaseService {
         m.material_received_planned_date AS material_receive_date_planned,
         m.material_received_actual_date,
         m.material_received_actual_date AS material_receive_date_actual,
-        m.geo_tagged_images->>'kanta_parchi_url' AS kanta_parchi_url,
-        m.geo_tagged_images->>'loaded_vehicle_image_url' AS loaded_vehicle_image_url,
-        m.geo_tagged_images->>'driver_photo_url' AS driver_photo_url,
+        m.geo_tagged_images->'dispatch_info' AS dispatch_info,
         m.geo_tagged_images,
         m.documents,
         m.invoice_no,
@@ -1850,9 +1850,7 @@ class PurchaseService {
         m.material_received_planned_date,
         m.material_received_actual_date,
         m.geo_tagged_images,
-        m.geo_tagged_images->>'kanta_parchi_url' AS kanta_parchi_url,
-        m.geo_tagged_images->>'loaded_vehicle_image_url' AS loaded_vehicle_image_url,
-        m.geo_tagged_images->>'driver_photo_url' AS driver_photo_url,
+        m.geo_tagged_images->'dispatch_info' AS dispatch_info,
         m.documents,
         m.invoice_no,
         m.purchase_details_tally,
@@ -2033,9 +2031,7 @@ class PurchaseService {
         m.material_received_planned_date AS material_receive_date_planned,
         m.material_received_actual_date,
         m.material_received_actual_date AS material_receive_date_actual,
-        m.geo_tagged_images->>'kanta_parchi_url' AS kanta_parchi_url,
-        m.geo_tagged_images->>'loaded_vehicle_image_url' AS loaded_vehicle_image_url,
-        m.geo_tagged_images->>'driver_photo_url' AS driver_photo_url,
+        m.geo_tagged_images->'dispatch_info' AS dispatch_info,
         m.geo_tagged_images,
         m.documents,
         m.invoice_no,
@@ -2107,9 +2103,7 @@ class PurchaseService {
           m.material_received_planned_date,
           m.material_received_actual_date,
           m.geo_tagged_images,
-          m.geo_tagged_images->>'kanta_parchi_url' AS kanta_parchi_url,
-          m.geo_tagged_images->>'loaded_vehicle_image_url' AS loaded_vehicle_image_url,
-          m.geo_tagged_images->>'driver_photo_url' AS driver_photo_url,
+          m.geo_tagged_images->'dispatch_info' AS dispatch_info,
           m.documents,
           m.invoice_no,
           m.purchase_details_tally,
@@ -2164,8 +2158,9 @@ class PurchaseService {
     }
   };
 
-  // Replacement orders - merge one section into replacement_material_information.
-  // Only that JSON column is written; status, quantities, dates and other columns stay untouched.
+  // Replacement orders - save one section: dispatch_info into geo_tagged_images (same shape as a
+  // normal dispatch), inhouse_replacement_info into replacement_material_information.
+  // Status, quantities and other columns stay untouched.
   addReplacementMaterialEntry = async ({ receivingId, section, payload, user }) => {
     const client = await pool.connect();
     try {
@@ -2178,6 +2173,7 @@ class PurchaseService {
           id,
           status,
           material_received_qty_mt,
+          geo_tagged_images,
           replacement_material_information,
           quality_information->>'replacement_planned_date' AS chosen_planned_date,
           to_char(material_received_planned_date AT TIME ZONE 'Asia/Kolkata', 'YYYY-MM-DD')
@@ -2214,7 +2210,8 @@ class PurchaseService {
       };
 
       if (section === "inhouse_replacement_info") {
-        if (!existing.dispatch_info) {
+        // Dispatch lives in geo_tagged_images; older rows kept it in replacement_material_information
+        if (!row.geo_tagged_images?.dispatch_info && !existing.dispatch_info) {
           throw new BadRequestError(
             "Save the Vendor Dispatch information before In-house Receiving"
           );
@@ -2233,18 +2230,35 @@ class PurchaseService {
           ? toReceivedAt(payload.material_receive_date_actual)
           : null;
 
-      const { rows: updatedRows } = await client.query(
-        `
+      // Vendor dispatch goes to geo_tagged_images.dispatch_info, the same place as a normal
+      // dispatch (any older copy in replacement_material_information is dropped); in-house
+      // receiving stays in replacement_material_information.
+      const updateQuery =
+        section === "dispatch_info"
+          ? `
+        UPDATE public.material_received_information
+        SET geo_tagged_images =
+              COALESCE(geo_tagged_images, '{}'::jsonb) || jsonb_build_object('dispatch_info', $2::jsonb),
+            replacement_material_information =
+              NULLIF(COALESCE(replacement_material_information, '{}'::jsonb) - 'dispatch_info', '{}'::jsonb)
+        WHERE id = $1
+        RETURNING *
+      `
+          : `
         UPDATE public.material_received_information
         SET replacement_material_information =
             COALESCE(replacement_material_information, '{}'::jsonb)
-            || jsonb_build_object($2::text, $3::jsonb),
-            material_received_actual_date = COALESCE($4::timestamptz, material_received_actual_date)
+            || jsonb_build_object('inhouse_replacement_info', $2::jsonb),
+            material_received_actual_date = COALESCE($3::timestamptz, material_received_actual_date)
         WHERE id = $1
         RETURNING *
-      `,
-        [receivingId, section, JSON.stringify(sectionData), receivedAt]
-      );
+      `;
+      const updateValues =
+        section === "dispatch_info"
+          ? [receivingId, JSON.stringify(sectionData)]
+          : [receivingId, JSON.stringify(sectionData), receivedAt];
+
+      const { rows: updatedRows } = await client.query(updateQuery, updateValues);
 
       await client.query("COMMIT");
 
