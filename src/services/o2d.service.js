@@ -8587,8 +8587,7 @@ class O2dService {
 
     try {
       const { weekStart: defaultWeekStart } = getCurrentKpiWeekDates();
-      const weekStart = startDate || defaultWeekStart;
-      const weekEnd = endDate || addDays(weekStart, 6);
+      const weekEnd = endDate || addDays(defaultWeekStart, 6);
 
       const query = `
         WITH normalized_orders AS (
@@ -8618,16 +8617,14 @@ class O2dService {
             AND LOWER(BTRIM(COALESCE(so.rod_size, ''))) <> 'dross'
             AND COALESCE(BTRIM(so.dispatch_info->>'dispatch_type'), '') <> 'Order Cancel'
         )
-        SELECT *
-        FROM normalized_orders
-        WHERE planned_delivery_date BETWEEN $1::date AND $2::date
-          AND actual_delivery_date BETWEEN $1::date AND $2::date
-          AND planned_delivery_date < actual_delivery_date
-        ORDER BY planned_delivery_date ASC, id ASC;
-      `;
+            SELECT *
+            FROM normalized_orders
+            WHERE actual_delivery_date <= $1::date
+              AND planned_delivery_date < actual_delivery_date
+            ORDER BY planned_delivery_date ASC, id ASC;
+          `;
 
-      const result = await pool.query(query, [weekStart, weekEnd]);
-
+      const result = await pool.query(query, [weekEnd]);
       return result.rows;
     } catch (error) {
       console.error("Error loading delayed dispatch data for this week:", error);
@@ -8734,9 +8731,10 @@ class O2dService {
     };
 
     try {
+      // startDate ab use nahi hoti: endDate tak ke saare delayed payments
+      // endDate na ho to is week ki end date (Sunday) default
       const { weekStart: defaultWeekStart } = getCurrentKpiWeekDates();
-      const weekStart = startDate || defaultWeekStart;
-      const weekEnd = endDate || addDays(weekStart, 6);
+      const weekEnd = endDate || addDays(defaultWeekStart, 6);
 
       const query = `
         WITH normalized_payments AS (
@@ -8770,13 +8768,12 @@ class O2dService {
         )
         SELECT *
         FROM normalized_payments
-        WHERE planned_payment_date::date BETWEEN $1::date AND $2::date
-          AND actual_payment_date::date BETWEEN $1::date AND $2::date
+        WHERE actual_payment_date::date <= $1::date
           AND planned_payment_date < actual_payment_date
         ORDER BY planned_payment_date ASC, id ASC;
       `;
 
-      const result = await pool.query(query, [weekStart, weekEnd]);
+      const result = await pool.query(query, [weekEnd]);
 
       return result.rows;
     } catch (error) {
@@ -8784,8 +8781,6 @@ class O2dService {
       throw error;
     }
   }
-
-  // jhjk
 
   async getCrmComplaintsDataThisWeek(startDate, endDate) {
     try {

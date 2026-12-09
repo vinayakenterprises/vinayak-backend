@@ -2488,9 +2488,16 @@ class O2dController {
   getAssignedDeliveryAndWeightByCRM = async (req, res, next) => {
     try {
       const userId = req.user?.id || null;
-      const isAdmin =
-        req.user?.role?.toLowerCase() === "admin" &&
-        req.user?.department?.toLowerCase() === "admin";
+      // const isAdmin =
+      //   req.user?.role?.toLowerCase() === "admin" &&
+      //   req.user?.department?.toLowerCase() === "admin";
+      const role = req.user?.role?.trim().toLowerCase();
+      const department = req.user?.department?.trim().toLowerCase();
+
+      const canViewAll =
+        (role === "admin" && department === "admin") ||
+        (role === "executive assistant" && department === "admin") ||
+        (role === "md" && department === "management");
       const { page, pageSize, search, deliveryStatus, settlement } = req.query;
       const result = await o2dService.getAssignedDeliveryAndWeightByCRM(
         userId,
@@ -2499,7 +2506,8 @@ class O2dController {
         search,
         deliveryStatus,
         settlement,
-        isAdmin
+        // isAdmin
+        canViewAll
       );
       return res.status(200).json({
         status: "success",
