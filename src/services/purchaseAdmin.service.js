@@ -29,14 +29,16 @@ const TALLY_CN_DN_URL = `COALESCE(
 const TODAY_IST = `(now() AT TIME ZONE 'Asia/Kolkata')::date`;
 const istDate = (expr) => `((${expr}) AT TIME ZONE 'Asia/Kolkata')::date`;
 
+// Material receive TAT: planned = the date entered on the PO (consignment copy only if the PO has none)
+const RECEIVE_PLANNED_DATE = `COALESCE(p.material_receive_date, ${istDate("m.material_received_planned_date")})`;
 // Planned dates earlier than the PO itself are test/placeholder values (e.g. 1989): never count them as late
-const PLANNED_DATE_SUSPECT = `(m.material_received_planned_date IS NOT NULL
-  AND ${istDate("m.material_received_planned_date")} < ${istDate("p.created_at")})`;
+const PLANNED_DATE_SUSPECT = `(${RECEIVE_PLANNED_DATE} IS NOT NULL
+  AND ${RECEIVE_PLANNED_DATE} < ${istDate("p.created_at")})`;
 const LATE_DAYS = `(CASE
-  WHEN m.material_received_planned_date IS NULL OR ${PLANNED_DATE_SUSPECT} THEN NULL
+  WHEN ${RECEIVE_PLANNED_DATE} IS NULL OR ${PLANNED_DATE_SUSPECT} THEN NULL
   ELSE GREATEST(0,
     COALESCE(${istDate("m.material_received_actual_date")}, ${TODAY_IST})
-    - ${istDate("m.material_received_planned_date")})
+    - ${RECEIVE_PLANNED_DATE})
 END)`;
 
 // sent_for_po_at carries a zone; po_completed_at is a UTC wall-clock value without one
@@ -335,7 +337,6 @@ class PurchaseAdminService {
         p.accounts_info->'po_information_from_tally'->>'pdf_url' AS po_pdf_url,
         ${SENT_FOR_PO_AT} AS sent_for_po_at,
         ${PO_COMPLETED_AT} AS po_completed_at,
-        ROUND(EXTRACT(EPOCH FROM (${PO_COMPLETED_AT} - ${SENT_FOR_PO_AT})) / 3600.0, 1) AS po_tat_hours,
         ${PO_STAGE} AS stage,
         agg.consignments, agg.received_mt, agg.in_transit_mt, agg.last_received_at,
         agg.replacements, agg.tally_amount,
@@ -375,6 +376,7 @@ class PurchaseAdminService {
         m.*, m.id AS receiving_id, m.id AS consignment_entry_id,
         v.vendor_name, p.vendor_id, p.material, p.purity, p.purchase_type,
         p.quantity AS po_quantity, p.created_at AS po_created_at,
+        to_char(${RECEIVE_PLANNED_DATE}, 'YYYY-MM-DD') AS po_material_receive_date,
         p.accounts_info->'po_information_from_tally'->>'orderno' AS po_order_no,
         ${RECEIPT_STATE} AS receipt_state,
         m.quality_information->>'status' AS quality_status,
@@ -412,7 +414,7 @@ class PurchaseAdminService {
       SELECT
         m.id, m.purchase_id, m.rate, m.created_at AS raised_at,
         m.material_received_qty_mt AS replacement_qty_mt,
-        m.quality_information, m.replacement_material_information,
+        m.quality_information, m.replacement_material_information, m.material_received_actual_date,
         COALESCE(NULLIF(m.quality_information->>'parent_mrid', '')::bigint, parent.id) AS parent_mrid,
         COALESCE(m.quality_information->>'replacement_type',
                  parent.quality_information->'not_okay_details'->>'replacement_type') AS replacement_type,
@@ -493,6 +495,44 @@ class PurchaseAdminService {
     };
   }
 
+  /**
+   * The few fields each TAT needs, for every PO / consignment / replacement, so the dashboard
+   * counts on time vs late with the same working-hours rules as the tables (purchaseTats.js).
+   */
+  async getTatInputs() {
+    const [poResult, consignmentResult, replacementResult] = await Promise.all([
+      pool.query(
+        `SELECT p.id, p.created_at, ${SENT_FOR_PO_AT} AS sent_for_po_at, ${PO_COMPLETED_AT} AS po_completed_at
+         FROM purchases p`
+      ),
+      pool.query(
+        `SELECT m.id, m.purchase_id, m.status, m.material_received_actual_date,
+                p.created_at AS po_created_at,
+                to_char(${RECEIVE_PLANNED_DATE}, 'YYYY-MM-DD') AS po_material_receive_date,
+                m.quality_information->>'status' AS quality_status,
+                m.quality_information->>'status_updated_at' AS quality_updated_at
+         FROM material_received_information m
+         JOIN purchases p ON p.id = m.purchase_id
+         WHERE ${IS_CONSIGNMENT}`
+      ),
+      pool.query(
+        `SELECT m.id, m.purchase_id, m.material_received_actual_date,
+                ${REPLACEMENT_PLANNED_DATE} AS planned_date,
+                m.replacement_material_information->'inhouse_replacement_info'->>'material_receive_date_actual'
+                  AS inhouse_received_at,
+                m.quality_information->>'status' AS quality_status,
+                m.quality_information->>'status_updated_at' AS quality_updated_at
+         FROM material_received_information m
+         WHERE m.status = 'Replacement'`
+      ),
+    ]);
+    return {
+      purchase_orders: poResult.rows,
+      consignments: consignmentResult.rows,
+      replacements: replacementResult.rows,
+    };
+  }
+
   async getVendorPerformance(query) {
     const paging = readPaging(query);
     const filters = new Filters();
@@ -513,10 +553,10 @@ class PurchaseAdminService {
           COUNT(*) FILTER (WHERE ${IS_CONSIGNMENT}) AS consignments,
           COALESCE(SUM(m.material_received_qty_mt) FILTER (WHERE ${IS_CONSIGNMENT} AND ${IS_RECEIVED}), 0) AS received_mt,
           COUNT(*) FILTER (WHERE ${IS_CONSIGNMENT} AND ${IS_RECEIVED}
-            AND m.material_received_planned_date IS NOT NULL AND NOT ${PLANNED_DATE_SUSPECT}) AS timed,
+            AND ${RECEIVE_PLANNED_DATE} IS NOT NULL AND NOT ${PLANNED_DATE_SUSPECT}) AS timed,
           COUNT(*) FILTER (WHERE ${IS_CONSIGNMENT} AND ${IS_RECEIVED}
-            AND m.material_received_planned_date IS NOT NULL AND NOT ${PLANNED_DATE_SUSPECT}
-            AND ${istDate("m.material_received_actual_date")} <= ${istDate("m.material_received_planned_date")}) AS on_time,
+            AND ${RECEIVE_PLANNED_DATE} IS NOT NULL AND NOT ${PLANNED_DATE_SUSPECT}
+            AND ${istDate("m.material_received_actual_date")} <= ${RECEIVE_PLANNED_DATE}) AS on_time,
           COUNT(*) FILTER (WHERE ${IS_CONSIGNMENT} AND m.quality_information->>'status' IN ('Okay', 'Not Okay')) AS inspected,
           COUNT(*) FILTER (WHERE ${IS_CONSIGNMENT} AND m.quality_information->>'status' = 'Not Okay') AS rejected,
           COUNT(*) FILTER (WHERE m.status = 'Replacement') AS replacements,

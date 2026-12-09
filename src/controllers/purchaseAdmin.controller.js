@@ -27,6 +27,15 @@ class PurchaseAdminController {
     }
   };
 
+  getTatInputs = async (req, res, next) => {
+    try {
+      const data = await purchaseAdminService.getTatInputs();
+      return res.status(200).json({ status: "success", data });
+    } catch (error) {
+      next(error);
+    }
+  };
+
   // Wraps a paged list service method in the standard response shape
   list = (method) => async (req, res, next) => {
     try {

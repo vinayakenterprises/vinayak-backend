@@ -172,5 +172,6 @@ router.get("/admin/material-receipts", ...adminOnly, purchaseAdminController.get
 router.get("/admin/replacements", ...adminOnly, purchaseAdminController.getReplacements);
 router.get("/admin/tally-receipts", ...adminOnly, purchaseAdminController.getTallyReceipts);
 router.get("/admin/vendor-performance", ...adminOnly, purchaseAdminController.getVendorPerformance);
+router.get("/admin/tat-inputs", ...adminOnly, purchaseAdminController.getTatInputs);
 
 export default router;
