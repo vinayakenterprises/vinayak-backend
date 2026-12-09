@@ -2489,8 +2489,10 @@ class PurchaseService {
       }
 
       // Vendor dispatch goes to geo_tagged_images.dispatch_info, the same place as a normal
-      // dispatch (any older copy in replacement_material_information is dropped); in-house
-      // receiving stays in replacement_material_information.
+      // dispatch (any older copy in replacement_material_information is dropped), and its
+      // invoice number to the invoice_no column like a normal dispatch: Tally purchase vouchers
+      // and CN/DN notes are matched to a receipt by that column. In-house receiving stays in
+      // replacement_material_information.
       const updateQuery =
         section === "dispatch_info"
           ? `
@@ -2498,7 +2500,8 @@ class PurchaseService {
         SET geo_tagged_images =
               COALESCE(geo_tagged_images, '{}'::jsonb) || jsonb_build_object('dispatch_info', $2::jsonb),
             replacement_material_information =
-              NULLIF(COALESCE(replacement_material_information, '{}'::jsonb) - 'dispatch_info', '{}'::jsonb)
+              NULLIF(COALESCE(replacement_material_information, '{}'::jsonb) - 'dispatch_info', '{}'::jsonb),
+            invoice_no = COALESCE(NULLIF(BTRIM($3::text), ''), invoice_no)
         WHERE id = $1
         RETURNING *
       `
@@ -2513,7 +2516,7 @@ class PurchaseService {
       `;
       const updateValues =
         section === "dispatch_info"
-          ? [receivingId, JSON.stringify(sectionData)]
+          ? [receivingId, JSON.stringify(sectionData), payload.invoice_number ?? null]
           : [receivingId, JSON.stringify(sectionData), receivedAt];
 
       const { rows: updatedRows } = await client.query(updateQuery, updateValues);
