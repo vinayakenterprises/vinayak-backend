@@ -514,12 +514,13 @@ class O2dController {
   getInvoiceExecutiveCompletedData = async (req, res, next) => {
     try {
       const userId = req.user?.id || null;
-      const { page, pageSize, search } = req.query;
+      const { page, pageSize, search, missingPdf } = req.query;
       const result = await o2dService.getInvoiceExecutiveCompletedData(
         userId,
         page,
         pageSize,
-        search
+        search,
+        missingPdf
       );
       return res.status(200).json({
         status: "success",
