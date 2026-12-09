@@ -3,6 +3,7 @@ import o2dController from "../controllers/o2d.controller.js";
 import { authMiddleware } from "../middlewares/auth.middleware.js";
 import { documentUpload, vehicleAndInvoiceUpload } from "../middlewares/upload.middleware.js";
 import multer from "multer";
+import hiddenRowsRoutes from "./hiddenRows.routes.js";
 
 const storage = multer.memoryStorage();
 
@@ -473,5 +474,6 @@ router.put("/upsert-weekly-followup-column", o2dController.upsertWeeklyFollowupC
 router.post("/save-crm-kpi-monthly-values", authMiddleware, o2dController.saveCrmKpiMonthlyValues);
 
 router.get("/sales-orders-summary", o2dController.getSalesOrdersSummary);
+router.use("/hidden-rows", hiddenRowsRoutes);
 
 export default router;
