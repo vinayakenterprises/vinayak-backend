@@ -788,6 +788,7 @@ class PurchaseService {
                 'material_received_actual_date', m.material_received_actual_date,
                 'material_receive_date_actual', m.material_received_actual_date,
                 'dispatch_info', m.geo_tagged_images->'dispatch_info',
+                'replacement_material_information', m.replacement_material_information,
                 'geo_tagged_images', m.geo_tagged_images,
                 'quality_information', m.quality_information,
                 'created_at', m.created_at,
@@ -897,6 +898,7 @@ class PurchaseService {
                 'material_received_actual_date', m.material_received_actual_date,
                 'material_receive_date_actual', m.material_received_actual_date,
                 'dispatch_info', m.geo_tagged_images->'dispatch_info',
+                'replacement_material_information', m.replacement_material_information,
                 'geo_tagged_images', m.geo_tagged_images,
                 'quality_information', m.quality_information,
                 'created_at', m.created_at
@@ -1421,6 +1423,7 @@ class PurchaseService {
                 'material_received_actual_date', e.material_received_actual_date,
                 'material_receive_date_actual', e.material_received_actual_date,
                 'dispatch_info', e.geo_tagged_images->'dispatch_info',
+                'replacement_material_information', e.replacement_material_information,
                 'geo_tagged_images', e.geo_tagged_images,
                 'quality_information', e.quality_information,
                 'created_at', e.created_at,
@@ -1503,6 +1506,7 @@ class PurchaseService {
                 'material_received_actual_date', e.material_received_actual_date,
                 'material_receive_date_actual', e.material_received_actual_date,
                 'dispatch_info', e.geo_tagged_images->'dispatch_info',
+                'replacement_material_information', e.replacement_material_information,
                 'geo_tagged_images', e.geo_tagged_images,
                 'quality_information', e.quality_information,
                 'created_at', e.created_at,
@@ -1679,17 +1683,13 @@ class PurchaseService {
         ? parseFloat(rate)
         : parseFloat(purchase.rate) || 0;
 
-      // Material receive TAT is planned on the date entered when the PO was created;
-      // the form's copy is only a fallback for POs without one
-      const plannedDate = purchase.material_receive_date || material_receive_date_planned || null;
-
-      // Same shape as a replacement dispatch: geo_tagged_images.dispatch_info
+      // Same shape as a replacement dispatch: geo_tagged_images.dispatch_info.
+      // The planned date is not copied in; it lives in material_received_planned_date.
       const geo_tagged_images = {
         dispatch_info: {
           invoice_number: invoice_number || null,
           dispatched_quantity: Number(parseFloat(dispatched_quantity).toFixed(2)),
           rate: resolvedRate,
-          material_receive_date_planned: plannedDate,
           proofs,
           submitted_by: user?.id ?? null,
           submitted_by_name: user?.username ?? null,
@@ -1763,6 +1763,7 @@ class PurchaseService {
         m.material_received_actual_date,
         m.material_received_actual_date AS material_receive_date_actual,
         m.geo_tagged_images->'dispatch_info' AS dispatch_info,
+        m.replacement_material_information,
         m.geo_tagged_images,
         m.documents,
         m.invoice_no,
@@ -1887,6 +1888,7 @@ class PurchaseService {
                 'material_received_planned_date', m2.material_received_planned_date,
                 'material_received_actual_date', m2.material_received_actual_date,
                 'geo_tagged_images', m2.geo_tagged_images,
+                'replacement_material_information', m2.replacement_material_information,
                 'documents', m2.documents,
                 'invoice_no', m2.invoice_no,
                 'purchase_details_tally', m2.purchase_details_tally,
@@ -2032,6 +2034,7 @@ class PurchaseService {
         m.material_received_actual_date,
         m.material_received_actual_date AS material_receive_date_actual,
         m.geo_tagged_images->'dispatch_info' AS dispatch_info,
+        m.replacement_material_information,
         m.geo_tagged_images,
         m.documents,
         m.invoice_no,
@@ -2174,10 +2177,7 @@ class PurchaseService {
           status,
           material_received_qty_mt,
           geo_tagged_images,
-          replacement_material_information,
-          quality_information->>'replacement_planned_date' AS chosen_planned_date,
-          to_char(material_received_planned_date AT TIME ZONE 'Asia/Kolkata', 'YYYY-MM-DD')
-            AS column_planned_date_ist
+          replacement_material_information
         FROM public.material_received_information
         WHERE id = $1
         FOR UPDATE
@@ -2199,17 +2199,29 @@ class PurchaseService {
           ? row.replacement_material_information
           : {};
 
-      // Planned date always comes from the row, never the request: the date chosen at
-      // quality inspection, or (older replacements) the column as an IST date.
+      // The planned date is not stored in the sections: it lives on the row
+      // (material_received_planned_date, chosen at quality inspection).
+      const now = new Date();
       const sectionData = {
         ...payload,
-        material_receive_date_planned: row.chosen_planned_date || row.column_planned_date_ist || null,
         submitted_by: user?.id ?? null,
         submitted_by_name: user?.username ?? null,
-        submitted_at: new Date().toISOString(),
+        submitted_at: now.toISOString(),
       };
 
+      // In-house receipt time (timestamp with timezone): today -> exact submission time,
+      // an earlier date -> 09:30 IST of that day. It fills the row's receipt column like a
+      // normal consignment (Replacement Receive TAT and Quality Check TAT read it) and the
+      // JSON keeps the same value; the date the user picked stays in *_input.
+      const receivedAt =
+        section === "inhouse_replacement_info"
+          ? toReceivedAt(payload.material_receive_date_actual, now)
+          : null;
+
       if (section === "inhouse_replacement_info") {
+        sectionData.material_receive_date_actual_input = payload.material_receive_date_actual;
+        sectionData.material_receive_date_actual = receivedAt;
+
         // Dispatch lives in geo_tagged_images; older rows kept it in replacement_material_information
         if (!row.geo_tagged_images?.dispatch_info && !existing.dispatch_info) {
           throw new BadRequestError(
@@ -2222,13 +2234,6 @@ class PurchaseService {
         const balance = Math.max(0, replacementQty - (payload.material_received_qty || 0));
         sectionData.balance = Number(balance.toFixed(2));
       }
-
-      // In-house receipt also fills the row's receipt time, like a normal consignment:
-      // Replacement Receive TAT and the replacement's Quality Check TAT both read it
-      const receivedAt =
-        section === "inhouse_replacement_info"
-          ? toReceivedAt(payload.material_receive_date_actual)
-          : null;
 
       // Vendor dispatch goes to geo_tagged_images.dispatch_info, the same place as a normal
       // dispatch (any older copy in replacement_material_information is dropped); in-house
