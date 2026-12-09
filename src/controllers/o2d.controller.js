@@ -2212,16 +2212,27 @@ class O2dController {
 
   getInvoiceGenerationRequestData = async (req, res, next) => {
     try {
+      const includeMissingDocuments =
+        String(req.query.includeMissingDocuments || "").toLowerCase() === "true";
       let userId = req.user?.id || null;
+      const role = String(req.user?.role || "").trim().toLowerCase();
+      const department = String(req.user?.department || "").trim().toLowerCase();
+      const isAccountsSaleOrderExecutive =
+        role === "sale order executive" && department === "accounts";
+      const canViewAllInvoiceExecutiveTasks =
+        (role === "admin" && department === "admin") ||
+        (role === "md" && department === "management") ||
+        (role === "executive assistant" && department === "admin");
       const includeAllInvoiceExecutives =
-        String(req.user?.role || "").toLowerCase() === "sale order executive" &&
-        String(req.user?.department || "").toLowerCase() === "accounts";
+        isAccountsSaleOrderExecutive ||
+        (includeMissingDocuments && canViewAllInvoiceExecutiveTasks);
       if (!includeAllInvoiceExecutives && userId === 15) {
         userId = 10;
       }
       const order = await o2dService.getInvoiceGenerationRequestData(
         userId,
-        includeAllInvoiceExecutives
+        includeAllInvoiceExecutives,
+        includeMissingDocuments
       );
       return res.status(200).json({
         status: "success",

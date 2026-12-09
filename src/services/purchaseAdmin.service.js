@@ -79,7 +79,8 @@ const REPLACEMENT_PLANNED_DATE = `COALESCE(
 const REPLACEMENT_STATE = `(CASE
   WHEN m.quality_information->>'status' IN ('Okay', 'Not Okay') THEN 'Inspected'
   WHEN m.replacement_material_information ? 'inhouse_replacement_info' THEN 'Received'
-  WHEN m.replacement_material_information ? 'dispatch_info' THEN 'In Transit'
+  WHEN COALESCE(m.geo_tagged_images ? 'dispatch_info', false)
+    OR COALESCE(m.replacement_material_information ? 'dispatch_info', false) THEN 'In Transit'
   ELSE 'Awaiting Dispatch'
 END)`;
 const REPLACEMENT_OVERDUE = `(m.quality_information->>'status' IS NULL
@@ -415,6 +416,7 @@ class PurchaseAdminService {
         m.id, m.purchase_id, m.rate, m.created_at AS raised_at,
         m.material_received_qty_mt AS replacement_qty_mt,
         m.quality_information, m.replacement_material_information, m.material_received_actual_date,
+        m.geo_tagged_images->'dispatch_info' AS dispatch_info,
         COALESCE(NULLIF(m.quality_information->>'parent_mrid', '')::bigint, parent.id) AS parent_mrid,
         COALESCE(m.quality_information->>'replacement_type',
                  parent.quality_information->'not_okay_details'->>'replacement_type') AS replacement_type,

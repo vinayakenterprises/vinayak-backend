@@ -1,6 +1,7 @@
 import purchaseService from "../services/purchase.service.js";
 import { HTTP_STATUS } from "../utils/constants.js";
 import uploadFileToS3 from "../utils/helpers/uploadSOToS3.js";
+import { uploadDispatchProofs, validateDispatchProofFiles } from "../utils/helpers/dispatchProofs.js";
 
 class PurchaseController {
   // GET: Fetch vendors
@@ -673,7 +674,8 @@ class PurchaseController {
     }
   };
 
-  // 1. NEW: Step 1 - Vendor Dispatch (Kanta Parchi, Loaded Vehicle, Driver Photo, Invoice, Invoice No, Rate, Dispatched Qty)
+  // 1. Step 1 - Vendor Dispatch (Kanta Parchi, Invoice, E-way Bill, Bilty, Driver Photos,
+  // Loading Photos, Invoice No, Rate, Dispatched Qty). Same proofs as a replacement dispatch.
   addVehicleDispatchEntry = async (req, res, next) => {
     try {
       const purchaseId = parseInt(req.body.purchase_id || req.body.id, 10);
@@ -711,59 +713,23 @@ class PurchaseController {
       }
 
       const files = req.files || {};
-      const clientInvoiceFile = files.client_invoice?.[0];
-      const kantaParchiFile = files.kanta_parchi?.[0];
-      const loadedVehicleFile = files.loaded_vehicle_image?.[0];
-      const driverPhotoFile = files.driver_photo?.[0];
-
-      if (!kantaParchiFile || !loadedVehicleFile || !driverPhotoFile || !clientInvoiceFile) {
+      const proofError = validateDispatchProofFiles(files);
+      if (proofError) {
         return res.status(HTTP_STATUS.BAD_REQUEST).json({
           status: "error",
-          message:
-            "Kanta Parchi, Loaded Vehicle Image, Driver Photo, and Client Invoice PDF are required",
-        });
-      }
-
-      if (
-        clientInvoiceFile.mimetype !== "application/pdf" &&
-        !clientInvoiceFile.originalname?.toLowerCase().endsWith(".pdf")
-      ) {
-        return res.status(HTTP_STATUS.BAD_REQUEST).json({
-          status: "error",
-          message: "Client Invoice must be a PDF",
+          message: proofError,
         });
       }
 
       const companyName = process.env.COMPANY_NAME || "default-company";
-
-      const clientInvoiceUrl = await uploadFileToS3(
-        clientInvoiceFile,
-        `${companyName}/purchase-orders/${purchaseId}/deo/client-invoice`
-      );
-
-      const kanta_parchi_url = await uploadFileToS3(
-        kantaParchiFile,
-        `${companyName}/purchase-orders/${purchaseId}/deo/kanta-parchi-document`
-      );
-
-      const loaded_vehicle_image_url = await uploadFileToS3(
-        loadedVehicleFile,
-        `${companyName}/purchase-orders/${purchaseId}/deo/loaded-vehicle-image`
-      );
-
-      const driver_photo_url = await uploadFileToS3(
-        driverPhotoFile,
-        `${companyName}/purchase-orders/${purchaseId}/deo/driver-photo`
+      const proofs = await uploadDispatchProofs(
+        files,
+        `${companyName}/purchase-orders/${purchaseId}/dispatch`
       );
 
       const updatedPurchase = await purchaseService.addVehicleDispatchEntry({
         purchaseId,
-        kanta_parchi_url,
-        loaded_vehicle_image_url,
-        driver_photo_url,
-        documents: {
-          client_invoice: clientInvoiceUrl,
-        },
+        proofs,
         material_receive_date_planned,
         dispatched_quantity: parsedDispatchedQty,
         rate: parsedRate,
@@ -983,8 +949,9 @@ class PurchaseController {
     }
   };
 
-  // 5. Replacement orders - save one section (dispatch_info | inhouse_replacement_info)
-  // of replacement_material_information with its proofs uploaded to S3.
+  // 5. Replacement orders - save one section with its proofs uploaded to S3:
+  // dispatch_info -> geo_tagged_images.dispatch_info (same proofs as a normal dispatch),
+  // inhouse_replacement_info -> replacement_material_information.inhouse_replacement_info.
   // The JSON is always built here from validated fields; any client-sent
   // replacement_material_information is ignored so a stale copy can't overwrite saved data.
   addReplacementMaterialEntry = async (req, res, next) => {
@@ -1028,42 +995,18 @@ class PurchaseController {
           return badRequest("Valid dispatched_quantity (> 0) is required");
         }
 
-        const clientInvoiceFile = files.client_invoice?.[0];
-        const kantaParchiFile = files.dispatch_kanta_parchi?.[0];
-        const loadedVehicleFile = files.loaded_vehicle_image?.[0];
-        const driverPhotoFile = files.driver_photo?.[0];
-
-        if (!clientInvoiceFile || !kantaParchiFile || !loadedVehicleFile || !driverPhotoFile) {
-          return badRequest(
-            "Kanta Parchi, Loaded Vehicle Image, Driver Photo, and Client Invoice PDF are required"
-          );
+        const proofError = validateDispatchProofFiles(files);
+        if (proofError) {
+          return badRequest(proofError);
         }
 
-        if (
-          clientInvoiceFile.mimetype !== "application/pdf" &&
-          !clientInvoiceFile.originalname?.toLowerCase().endsWith(".pdf")
-        ) {
-          return badRequest("Client Invoice must be a PDF");
-        }
-
-        const [clientInvoiceUrl, kantaParchiUrl, loadedVehicleUrl, driverPhotoUrl] =
-          await Promise.all([
-            uploadFileToS3(clientInvoiceFile, `${basePath}/dispatch/client-invoice`),
-            uploadFileToS3(kantaParchiFile, `${basePath}/dispatch/kanta-parchi`),
-            uploadFileToS3(loadedVehicleFile, `${basePath}/dispatch/loaded-vehicle-image`),
-            uploadFileToS3(driverPhotoFile, `${basePath}/dispatch/driver-photo`),
-          ]);
+        const proofs = await uploadDispatchProofs(files, `${basePath}/dispatch`);
 
         payload = {
           invoice_number: invoiceNumber,
           dispatched_quantity: Number(parsedDispatchedQty.toFixed(2)),
           rate: parsedRate,
-          proofs: {
-            client_invoice: clientInvoiceUrl,
-            kanta_parchi: kantaParchiUrl,
-            loaded_vehicle_image: loadedVehicleUrl,
-            driver_photo: driverPhotoUrl,
-          },
+          proofs,
         };
       } else {
         const actualDate = req.body.material_receive_date_actual;
