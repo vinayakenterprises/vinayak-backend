@@ -601,7 +601,7 @@ class PurchaseController {
       );
       const search = (req.body.search || req.query.search || "").trim();
 
-      const { rows, totalItems } = await purchaseService.getQualityOkayMaterialReceipts({
+      const { rows, totalItems, summary } = await purchaseService.getQualityOkayMaterialReceipts({
         page,
         pageSize,
         search,
@@ -610,6 +610,7 @@ class PurchaseController {
       return res.status(HTTP_STATUS.OK).json({
         status: "success",
         data: rows,
+        summary,
         pagination: {
           totalItems,
           totalPages: Math.ceil(totalItems / pageSize) || 1,
@@ -788,6 +789,12 @@ class PurchaseController {
           message: proofError,
         });
       }
+
+      // Reject a duplicate invoice before uploading proofs (the save checks again in its transaction)
+      await purchaseService.assertDispatchInvoiceAvailable({
+        purchaseId,
+        invoiceNo: trimmedInvoiceNumber,
+      });
 
       const companyName = process.env.COMPANY_NAME || "default-company";
       const proofs = await uploadDispatchProofs(
@@ -1077,6 +1084,9 @@ class PurchaseController {
         if (proofError) {
           return badRequest(proofError);
         }
+
+        // Reject a duplicate invoice before uploading proofs (the save checks again in its transaction)
+        await purchaseService.assertDispatchInvoiceAvailable({ receivingId, invoiceNo: invoiceNumber });
 
         const proofs = await uploadDispatchProofs(files, `${basePath}/dispatch`);
 

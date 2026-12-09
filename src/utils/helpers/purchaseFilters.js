@@ -75,3 +75,65 @@ export const toSummary = (row = {}) =>
       return [key, Number.isFinite(n) ? n : value];
     })
   );
+
+/** Indian financial year (1 April – 31 March) of an IST date, e.g. { start: "2026-04-01", end: "2027-03-31", label: "2026-27" } */
+export const getFinancialYear = (at = new Date()) => {
+  const ist = new Date(new Date(at).getTime() + 330 * 60 * 1000); // IST wall clock in UTC fields
+  const year = ist.getUTCMonth() >= 3 ? ist.getUTCFullYear() : ist.getUTCFullYear() - 1;
+  return {
+    start: `${year}-04-01`,
+    end: `${year + 1}-03-31`,
+    label: `${year}-${String((year + 1) % 100).padStart(2, "0")}`,
+  };
+};
+
+/**
+ * A vendor's invoice number may be used on only one receipt per financial year (the vendor's
+ * numbering restarts each April). The year is taken from the date a receipt is saved (its
+ * created_at; `at` for the one being saved now). Numbers compare trimmed and case-insensitive.
+ *
+ * Call inside the save's transaction, before writing: the advisory lock makes a second save of
+ * the same vendor + number wait for the first to commit, then see it.
+ * Throws BadRequestError when another receipt (not `excludeId`) already has the number.
+ */
+export const assertInvoiceUniqueForVendorFY = async (
+  client,
+  { purchaseId, invoiceNo, excludeId = null, at = new Date() }
+) => {
+  const invoice = String(invoiceNo ?? "").trim();
+  if (!invoice) return;
+
+  const { rows: vendorRows } = await client.query(
+    `SELECT p.vendor_id, v.vendor_name
+     FROM public.purchases p
+     LEFT JOIN public.vendors_data v ON v.id = p.vendor_id
+     WHERE p.id = $1`,
+    [purchaseId]
+  );
+  const vendor = vendorRows[0];
+  if (!vendor?.vendor_id) return; // no vendor on the PO: nothing to compare against
+
+  await client.query("SELECT pg_advisory_xact_lock(hashtext($1))", [
+    `purchase-invoice:${vendor.vendor_id}:${invoice.toLowerCase()}`,
+  ]);
+
+  const fy = getFinancialYear(at);
+  const { rows } = await client.query(
+    `SELECT m.id
+     FROM public.material_received_information m
+     JOIN public.purchases p ON p.id = m.purchase_id
+     WHERE p.vendor_id = $1
+       AND LOWER(BTRIM(m.invoice_no::text)) = LOWER($2)
+       AND ${istDate("m.created_at")} BETWEEN $3::date AND $4::date
+       AND ($5::bigint IS NULL OR m.id <> $5::bigint)
+     ORDER BY m.id
+     LIMIT 1`,
+    [vendor.vendor_id, invoice, fy.start, fy.end, excludeId]
+  );
+
+  if (rows.length) {
+    throw new BadRequestError(
+      `Invoice ${invoice} is already recorded for ${vendor.vendor_name || "this vendor"} in FY ${fy.label} (MR #${rows[0].id}). Invoice numbers must be unique per vendor within a financial year.`
+    );
+  }
+};
