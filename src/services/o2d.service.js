@@ -2666,16 +2666,20 @@ class O2dService {
       }
       if (String(missingPdf).toLowerCase() === "true") {
         filters.push(`
-          EXISTS (
-            SELECT 1
-            FROM jsonb_array_elements(
-              CASE
-                WHEN jsonb_typeof(invoice_and_dispatch->'invoices') = 'array'
-                  THEN invoice_and_dispatch->'invoices'
-                ELSE '[]'::jsonb
-              END
-            ) AS invoice_entry(invoice_data)
-            WHERE NULLIF(BTRIM(invoice_entry.invoice_data->>'invoice_url'), '') IS NULL
+          (
+            EXISTS (
+              SELECT 1
+              FROM jsonb_array_elements(
+                CASE
+                  WHEN jsonb_typeof(invoice_and_dispatch->'invoices') = 'array'
+                    THEN invoice_and_dispatch->'invoices'
+                  ELSE '[]'::jsonb
+                END
+              ) AS invoice_entry(invoice_data)
+              WHERE NULLIF(BTRIM(invoice_entry.invoice_data->>'invoice_url'), '') IS NULL
+            )
+            OR NULLIF(BTRIM(vehicle_arrangement->>'bilty_url'), '') IS NULL
+            OR NULLIF(BTRIM(vehicle_arrangement->>'kanta_parchi_url'), '') IS NULL
           )
         `);
       }
@@ -7835,7 +7839,11 @@ class O2dService {
     }
   }
 
-  async getInvoiceGenerationRequestData(userId, includeAllInvoiceExecutives = false) {
+  async getInvoiceGenerationRequestData(
+    userId,
+    includeAllInvoiceExecutives = false,
+    includeMissingDocuments = false
+  ) {
     try {
       const assignmentFilter = includeAllInvoiceExecutives
         ? `EXISTS (
@@ -7846,10 +7854,44 @@ class O2dService {
               AND invoice_user.department = 'Accounts'
           )`
         : "so.invoice_and_dispatch->>'assign_to' = $1";
+      const missingDocumentsFilter = includeMissingDocuments
+        ? `
+          OR EXISTS (
+            SELECT 1
+            FROM jsonb_array_elements(
+              CASE
+                WHEN jsonb_typeof(so.invoice_and_dispatch->'invoices') = 'array'
+                  THEN so.invoice_and_dispatch->'invoices'
+                ELSE '[]'::jsonb
+              END
+            ) AS invoice_entry(invoice_data)
+            WHERE NULLIF(BTRIM(invoice_entry.invoice_data->>'invoice_url'), '') IS NULL
+          )
+          OR (
+            NULLIF(BTRIM(so.invoice_and_dispatch->>'invoice_completed_at'), '') IS NOT NULL
+            AND NOT EXISTS (
+              SELECT 1
+              FROM jsonb_array_elements(
+                CASE
+                  WHEN jsonb_typeof(so.invoice_and_dispatch->'invoices') = 'array'
+                    THEN so.invoice_and_dispatch->'invoices'
+                  ELSE '[]'::jsonb
+                END
+              ) AS invoice_entry(invoice_data)
+              WHERE NULLIF(BTRIM(invoice_entry.invoice_data->>'invoice_url'), '') IS NOT NULL
+            )
+          )
+          OR NULLIF(BTRIM(so.vehicle_arrangement->>'bilty_url'), '') IS NULL
+          OR NULLIF(BTRIM(so.vehicle_arrangement->>'kanta_parchi_url'), '') IS NULL
+        `
+        : "";
       const query = `
       SELECT so.* FROM public.sales_orders so
       WHERE ${assignmentFilter}
-        AND so.invoice_and_dispatch->>'invoice_completed_at' IS NULL
+        AND (
+          NULLIF(BTRIM(so.invoice_and_dispatch->>'invoice_completed_at'), '') IS NULL
+          ${missingDocumentsFilter}
+        )
       ORDER BY so.id DESC
     `;
       const { rows } = await pool.query(query, includeAllInvoiceExecutives ? [] : [userId]);
