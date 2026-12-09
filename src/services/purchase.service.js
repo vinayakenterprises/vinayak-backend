@@ -39,6 +39,46 @@ const PO_DISPATCH_AGGREGATES = `LEFT JOIN LATERAL (
   WHERE m.purchase_id = p.id
 ) agg ON true`;
 
+// ---------- Purchase Summary payment totals ----------
+// Same rules as computeReceiptMetrics in the frontend's PurchaseSummary.jsx: change both together.
+
+// Payment is due this many calendar days after the MR date
+const PAYMENT_TAT_DAYS = 4;
+
+// Invoice value: only Tally's purchase voucher amount; NULL until Tally sends it
+const PAYMENT_TALLY_AMOUNT = jsonNumber("mr.purchase_details_tally->'receiving_details'->>'amount'");
+
+// Tally CN/DN note: under cn_dn_details when that is an object, else at the top level
+const PAYMENT_TALLY_NOTE = `(CASE
+  WHEN jsonb_typeof(mr.purchase_details_tally->'cn_dn_details') = 'object'
+    THEN mr.purchase_details_tally->'cn_dn_details'->'cn_dn_details_from_tally'
+  ELSE mr.purchase_details_tally->'cn_dn_details_from_tally'
+END)`;
+const PAYMENT_NOTE_TYPE = `BTRIM(COALESCE(${PAYMENT_TALLY_NOTE}->>'document_type', ''))`;
+const PAYMENT_NOTE_IS_CREDIT = `(${PAYMENT_NOTE_TYPE} ~* 'credit' OR ${PAYMENT_NOTE_TYPE} ~* '^cn\\y' OR ${PAYMENT_NOTE_TYPE} ~* '^c/n\\y')`;
+const PAYMENT_NOTE_AMOUNT = `COALESCE(${jsonNumber(`${PAYMENT_TALLY_NOTE}->>'credit_debit_note_amount'`)}, 0)`;
+
+// Payments made: entries are numbers, numeric strings or { amount } / { value } objects
+const PAYMENT_TOTAL_PAID = `COALESCE((
+  SELECT SUM(COALESCE(CASE jsonb_typeof(e)
+    WHEN 'number' THEN (e #>> '{}')::numeric
+    WHEN 'string' THEN ${jsonNumber("e #>> '{}'")}
+    WHEN 'object' THEN ${jsonNumber("COALESCE(e->>'amount', e->>'value')")}
+  END, 0))
+  FROM jsonb_array_elements(
+    CASE WHEN jsonb_typeof(mr.payment_history) = 'array' THEN mr.payment_history ELSE '[]'::jsonb END
+  ) e
+), 0)`;
+
+// Balance = invoice value + CN - DN - TDS - payments; this is everything after the invoice value
+const PAYMENT_BALANCE_ADJUSTMENTS = `(
+  COALESCE(mr.cn, 0) + (CASE WHEN ${PAYMENT_NOTE_IS_CREDIT} THEN ${PAYMENT_NOTE_AMOUNT} ELSE 0 END)
+  - COALESCE(mr.dn, 0)
+  - (CASE WHEN ${PAYMENT_NOTE_TYPE} <> '' AND NOT ${PAYMENT_NOTE_IS_CREDIT} THEN ${PAYMENT_NOTE_AMOUNT} ELSE 0 END)
+  - COALESCE(mr.tds, 0)
+  - ${PAYMENT_TOTAL_PAID}
+)`;
+
 // Planned receive date of a consignment: the date on the PO, else the row's planned date (IST)
 const RECEIVE_PLANNED_DATE = `COALESCE(p.material_receive_date, ${istDate("m.material_received_planned_date")})`;
 
@@ -1787,8 +1827,37 @@ class PurchaseService {
     `;
       queryParams.push(pageSize, offset);
 
+      // Card totals over every receipt matching the search (not just this page)
+      const summaryResult = await pool.query(
+        `
+      WITH receipt AS (
+        SELECT
+          ${PAYMENT_TALLY_AMOUNT} AS tally_amount,
+          ${PAYMENT_BALANCE_ADJUSTMENTS} AS adjustments,
+          ${TODAY_IST} BETWEEN ${istDate("mr.created_at")}
+            AND ${istDate("mr.created_at")} + ${PAYMENT_TAT_DAYS} AS within_tat
+        FROM public.material_received_information mr
+        LEFT JOIN public.purchases p ON mr.purchase_id = p.id
+        LEFT JOIN public.vendors_data v ON p.vendor_id = v.id
+        ${whereClause}
+      )
+      SELECT
+        COALESCE(SUM(GREATEST(tally_amount + adjustments, 0))
+          FILTER (WHERE tally_amount IS NOT NULL AND NOT within_tat), 0) AS overdue_amount,
+        COUNT(*) FILTER (WHERE NOT within_tat) AS overdue_count,
+        COUNT(*) FILTER (WHERE tally_amount IS NULL AND NOT within_tat) AS overdue_awaiting_tally,
+        COALESCE(SUM(GREATEST(tally_amount + adjustments, 0))
+          FILTER (WHERE tally_amount IS NOT NULL AND within_tat), 0) AS within_tat_amount,
+        COUNT(*) FILTER (WHERE within_tat) AS within_tat_count,
+        COUNT(*) FILTER (WHERE tally_amount IS NULL AND within_tat) AS within_tat_awaiting_tally,
+        COUNT(*) FILTER (WHERE tally_amount IS NULL) AS awaiting_tally_count
+      FROM receipt
+    `,
+        queryParams.slice(0, queryParams.length - 2)
+      );
+
       const { rows } = await pool.query(dataQuery, queryParams);
-      return { rows, totalItems };
+      return { rows, totalItems, summary: toSummary(summaryResult.rows[0]) };
     } catch (err) {
       console.error("Error in fetching quality Okay material receipts:", err.message);
       throw err;

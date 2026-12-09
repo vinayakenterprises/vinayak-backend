@@ -601,7 +601,7 @@ class PurchaseController {
       );
       const search = (req.body.search || req.query.search || "").trim();
 
-      const { rows, totalItems } = await purchaseService.getQualityOkayMaterialReceipts({
+      const { rows, totalItems, summary } = await purchaseService.getQualityOkayMaterialReceipts({
         page,
         pageSize,
         search,
@@ -610,6 +610,7 @@ class PurchaseController {
       return res.status(HTTP_STATUS.OK).json({
         status: "success",
         data: rows,
+        summary,
         pagination: {
           totalItems,
           totalPages: Math.ceil(totalItems / pageSize) || 1,
