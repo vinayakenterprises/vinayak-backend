@@ -1,6 +1,7 @@
 import { Router } from "express";
 import { authMiddleware } from "../middlewares/auth.middleware.js";
 import purchaseController from "../controllers/purchase.controller.js";
+import purchaseAdminController from "../controllers/purchaseAdmin.controller.js";
 import multer from "multer";
 import { documentUpload } from "../middlewares/upload.middleware.js";
 const upload = multer({
@@ -162,5 +163,14 @@ router.post(
   ]),
   purchaseController.addReplacementMaterialEntry
 );
+
+// Admin dashboard: read-only purchase reporting (Admin / MD only)
+const adminOnly = [authMiddleware, purchaseAdminController.requireAdmin];
+router.get("/admin/overview", ...adminOnly, purchaseAdminController.getOverview);
+router.get("/admin/purchase-orders", ...adminOnly, purchaseAdminController.getPurchaseOrders);
+router.get("/admin/material-receipts", ...adminOnly, purchaseAdminController.getMaterialReceipts);
+router.get("/admin/replacements", ...adminOnly, purchaseAdminController.getReplacements);
+router.get("/admin/tally-receipts", ...adminOnly, purchaseAdminController.getTallyReceipts);
+router.get("/admin/vendor-performance", ...adminOnly, purchaseAdminController.getVendorPerformance);
 
 export default router;
