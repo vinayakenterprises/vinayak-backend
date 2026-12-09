@@ -9,6 +9,38 @@ import {
 import uploadFileToS3 from "../utils/helpers/uploadSOToS3.js";
 import { BadRequestError, NotFoundError } from "../errors/customErrors.js";
 import { toPlannedDueAt, toReceivedAt } from "../utils/helpers/purchaseDates.js";
+import {
+  REPLACEMENT_OVERDUE,
+  REPLACEMENT_STATE,
+  TODAY_IST,
+  dateRangeCondition,
+  istDate,
+  toSummary,
+} from "../utils/helpers/purchaseFilters.js";
+
+// ---------- SQL pieces for the dashboard card totals ----------
+
+// Quality check TAT: material received + 2 working hours (same as the frontend purchaseTats.js)
+const QUALITY_CHECK_WORKING_HOURS = 2;
+
+// Numeric value from a jsonb text field, NULL when it is not a number
+const jsonNumber = (expr) =>
+  `(CASE WHEN (${expr}) ~ '^\\s*-?[0-9]+(\\.[0-9]+)?\\s*$' THEN (${expr})::numeric END)`;
+
+// Per PO: dispatched and received quantities of its consignments (replacement rows left out)
+const PO_DISPATCH_AGGREGATES = `LEFT JOIN LATERAL (
+  SELECT
+    COALESCE(SUM(m.dispatched_quantity) FILTER (WHERE m.status IS DISTINCT FROM 'Replacement'), 0)
+      AS dispatched_mt,
+    COALESCE(SUM(m.material_received_qty_mt) FILTER (
+      WHERE m.status IS DISTINCT FROM 'Replacement' AND m.material_received_actual_date IS NOT NULL
+    ), 0) AS received_mt
+  FROM public.material_received_information m
+  WHERE m.purchase_id = p.id
+) agg ON true`;
+
+// Planned receive date of a consignment: the date on the PO, else the row's planned date (IST)
+const RECEIVE_PLANNED_DATE = `COALESCE(p.material_receive_date, ${istDate("m.material_received_planned_date")})`;
 
 class PurchaseService {
   // Fetch vendors list (id and vendor_name)
@@ -131,8 +163,40 @@ class PurchaseService {
   //     throw err;
   //   }
   // };
-  getPurchases = async () => {
+  // Purchase Executive's PO list. Without `page` it returns every PO (old callers); with it,
+  // one page plus the card totals, all filtered by search / type / created-date range.
+  getPurchases = async ({ page = null, pageSize = 10, search = "", type = "", from = null, to = null } = {}) => {
     try {
+      const values = [];
+      let where = "WHERE TRUE";
+      const term = typeof search === "string" ? search.trim() : "";
+      if (term) {
+        values.push(`%${term}%`);
+        const ref = `$${values.length}`;
+        where += ` AND (
+          v.vendor_name ILIKE ${ref}
+          OR p.material ILIKE ${ref}
+          OR p.purchased_by ILIKE ${ref}
+          OR p.remarks ILIKE ${ref}
+          OR p.id::text ILIKE ${ref}
+          OR p.accounts_info->'po_information_from_tally'->>'orderno' ILIKE ${ref}
+        )`;
+      }
+      const purchaseType = typeof type === "string" ? type.trim() : "";
+      if (purchaseType && purchaseType.toLowerCase() !== "all") {
+        values.push(`%${purchaseType}%`);
+        where += ` AND p.purchase_type ILIKE $${values.length}`;
+      }
+      where += dateRangeCondition("p.created_at", { from, to }, values);
+
+      const paged = page !== null && page !== undefined;
+      const dataValues = [...values];
+      let limitSql = "";
+      if (paged) {
+        dataValues.push(pageSize, (page - 1) * pageSize);
+        limitSql = `LIMIT $${dataValues.length - 1} OFFSET $${dataValues.length}`;
+      }
+
       const query = `
         SELECT 
           p.id,
@@ -173,34 +237,43 @@ class PurchaseService {
                 AND m.quality_information->'not_okay_details'->>'replacement_raised' = 'true'
             ),
             '[]'::json
-          ) AS replacement_entries,
-
-          -- Consignments and replacements of this PO with the fields their TATs need (purchaseTats.js)
-          COALESCE(
-            (
-              SELECT json_agg(
-                json_build_object(
-                  'id', m.id,
-                  'status', m.status,
-                  'material_received_actual_date', m.material_received_actual_date,
-                  'material_received_planned_date', m.material_received_planned_date,
-                  'quality_information', m.quality_information,
-                  'replacement_material_information', m.replacement_material_information
-                )
-                ORDER BY m.id
-              )
-              FROM public.material_received_information m
-              WHERE m.purchase_id = p.id
-            ),
-            '[]'::json
-          ) AS tat_entries
+          ) AS replacement_entries
 
         FROM public.purchases p
         LEFT JOIN public.vendors_data v ON p.vendor_id = v.id
-        ORDER BY p.created_at DESC
+        ${where}
+        ORDER BY p.created_at DESC, p.id DESC
+        ${limitSql}
       `;
-      const { rows } = await pool.query(query);
-      return rows;
+      const { rows } = await pool.query(query, dataValues);
+      if (!paged) return rows;
+
+      const summaryResult = await pool.query(
+        `
+        SELECT
+          COUNT(*) AS total_pos,
+          COALESCE(SUM(p.quantity), 0) AS ordered_mt,
+          COALESCE(SUM(p.quantity * p.rate), 0) AS order_value,
+          COALESCE(SUM(agg.received_mt), 0) AS received_mt,
+          COALESCE(SUM(GREATEST(p.quantity - agg.received_mt, 0))
+            FILTER (WHERE p.order_status IS DISTINCT FROM 'Order Complete'), 0) AS pending_mt,
+          COUNT(*) FILTER (
+            WHERE NULLIF(p.accounts_info->>'po_completed_at', '') IS NULL
+              AND p.order_status IS DISTINCT FROM 'Order Complete'
+          ) AS awaiting_tally_po,
+          COUNT(*) FILTER (WHERE p.order_status = 'Order Complete') AS completed,
+          COUNT(*) FILTER (WHERE p.purchase_type ILIKE '%misc%') AS misc,
+          COUNT(*) FILTER (WHERE p.purchase_type IS NULL OR p.purchase_type NOT ILIKE '%misc%') AS regular
+        FROM public.purchases p
+        LEFT JOIN public.vendors_data v ON p.vendor_id = v.id
+        ${PO_DISPATCH_AGGREGATES}
+        ${where}
+      `,
+        values
+      );
+      const summary = toSummary(summaryResult.rows[0]);
+      summary.avg_rate = summary.ordered_mt > 0 ? summary.order_value / summary.ordered_mt : 0;
+      return { rows, totalItems: summary.total_pos, summary };
     } catch (err) {
       console.error("Error in fetching purchases list:", err.message);
       throw err;
@@ -710,7 +783,7 @@ class PurchaseService {
     }
   };
 
-  getDEOAssignedWorkData = async ({ page = 1, pageSize = 10, search = "" }) => {
+  getDEOAssignedWorkData = async ({ page = 1, pageSize = 10, search = "", from = null, to = null }) => {
     try {
       const offset = (page - 1) * pageSize;
 
@@ -735,6 +808,13 @@ class PurchaseService {
       `;
       }
 
+      // Date range (IST days) on p.created_at
+      const dateCondition = dateRangeCondition(
+        "p.created_at",
+        { from, to },
+        values
+      );
+
       const baseCondition = `
       WHERE
         p.accounts_info->>'sent_for_po_at' IS NOT NULL
@@ -753,6 +833,7 @@ class PurchaseService {
       LEFT JOIN public.vendors_data vd ON p.vendor_id = vd.id
       ${baseCondition}
       ${searchCondition}
+      ${dateCondition}
     `;
 
       const countResult = await pool.query(countQuery, values);
@@ -806,6 +887,7 @@ class PurchaseService {
       LEFT JOIN public.vendors_data vd ON p.vendor_id = vd.id
       ${baseCondition}
       ${searchCondition}
+      ${dateCondition}
       ORDER BY
         (p.accounts_info->>'sent_for_po_at')::TIMESTAMPTZ DESC,
         p.id DESC
@@ -815,9 +897,28 @@ class PurchaseService {
 
       const dataResult = await pool.query(dataQuery, dataValues);
 
+      // Card totals over the same filtered set (all pages)
+      const summaryResult = await pool.query(
+        `
+      SELECT
+        COUNT(*) AS total_pos,
+        COALESCE(SUM(p.quantity), 0) AS ordered_mt,
+        COALESCE(SUM(agg.dispatched_mt), 0) AS dispatched_mt,
+        COALESCE(SUM(GREATEST(p.quantity - agg.dispatched_mt, 0)), 0) AS pending_dispatch_mt
+      FROM public.purchases p
+      LEFT JOIN public.vendors_data vd ON p.vendor_id = vd.id
+      ${PO_DISPATCH_AGGREGATES}
+      ${baseCondition}
+      ${searchCondition}
+      ${dateCondition}
+    `,
+        values
+      );
+
       return {
         rows: dataResult.rows,
         totalItems,
+        summary: toSummary(summaryResult.rows[0]),
       };
     } catch (err) {
       console.error("Error in fetching DEO assigned work data:", err.message);
@@ -825,7 +926,7 @@ class PurchaseService {
     }
   };
 
-  getDEOWorkHistoryData = async ({ page = 1, pageSize = 10, search = "" }) => {
+  getDEOWorkHistoryData = async ({ page = 1, pageSize = 10, search = "", from = null, to = null }) => {
     try {
       const offset = (page - 1) * pageSize;
 
@@ -850,6 +951,13 @@ class PurchaseService {
       `;
       }
 
+      // Date range (IST days) on p.created_at
+      const dateCondition = dateRangeCondition(
+        "p.created_at",
+        { from, to },
+        values
+      );
+
       const baseCondition = `
       WHERE
         p.accounts_info->>'sent_for_po_at' IS NOT NULL
@@ -864,6 +972,7 @@ class PurchaseService {
       LEFT JOIN public.vendors_data vd ON p.vendor_id = vd.id
       ${baseCondition}
       ${searchCondition}
+      ${dateCondition}
     `;
 
       const countResult = await pool.query(countQuery, values);
@@ -913,6 +1022,7 @@ class PurchaseService {
       LEFT JOIN public.vendors_data vd ON p.vendor_id = vd.id
       ${baseCondition}
       ${searchCondition}
+      ${dateCondition}
       ORDER BY
         p.updated_at DESC,
         p.id DESC
@@ -922,9 +1032,27 @@ class PurchaseService {
 
       const dataResult = await pool.query(dataQuery, dataValues);
 
+      // Card totals over the same filtered set (all pages)
+      const summaryResult = await pool.query(
+        `
+      SELECT
+        COUNT(*) AS completed_pos,
+        COALESCE(SUM(p.quantity), 0) AS ordered_mt,
+        COALESCE(SUM(agg.received_mt), 0) AS received_mt
+      FROM public.purchases p
+      LEFT JOIN public.vendors_data vd ON p.vendor_id = vd.id
+      ${PO_DISPATCH_AGGREGATES}
+      ${baseCondition}
+      ${searchCondition}
+      ${dateCondition}
+    `,
+        values
+      );
+
       return {
         rows: dataResult.rows,
         totalItems,
+        summary: toSummary(summaryResult.rows[0]),
       };
     } catch (err) {
       console.error("Error in fetching DEO work history data:", err.message);
@@ -932,7 +1060,7 @@ class PurchaseService {
     }
   };
 
-  getDEOQualityConfirmationData = async ({ page = 1, pageSize = 10, search = "" }) => {
+  getDEOQualityConfirmationData = async ({ page = 1, pageSize = 10, search = "", from = null, to = null }) => {
     try {
       const offset = (page - 1) * pageSize;
 
@@ -958,6 +1086,13 @@ class PurchaseService {
       `;
       }
 
+      // Date range (IST days) on (NULLIF(m.quality_information->>'status_updated_at', ''))::timestamptz
+      const dateCondition = dateRangeCondition(
+        "(NULLIF(m.quality_information->>'status_updated_at', ''))::timestamptz",
+        { from, to },
+        values
+      );
+
       const baseCondition = `
       WHERE (
         m.quality_information IS NOT NULL 
@@ -975,6 +1110,7 @@ class PurchaseService {
       LEFT JOIN public.vendors_data vd ON p.vendor_id = vd.id
       ${baseCondition}
       ${searchCondition}
+      ${dateCondition}
     `;
 
       const countResult = await pool.query(countQuery, values);
@@ -1028,6 +1164,7 @@ class PurchaseService {
       LEFT JOIN public.vendors_data vd ON p.vendor_id = vd.id
       ${baseCondition}
       ${searchCondition}
+      ${dateCondition}
       ORDER BY
         (m.quality_information->>'status_updated_at') DESC NULLS LAST,
         m.created_at DESC,
@@ -1038,9 +1175,30 @@ class PurchaseService {
 
       const dataResult = await pool.query(dataQuery, dataValues);
 
+      // Card totals over the same filtered set (all pages)
+      const summaryResult = await pool.query(
+        `
+      SELECT
+        COUNT(*) AS inspected,
+        COUNT(*) FILTER (WHERE m.quality_information->>'status' = 'Okay') AS okay,
+        COUNT(*) FILTER (WHERE m.quality_information->>'status' = 'Not Okay') AS not_okay,
+        COALESCE(SUM(${jsonNumber("m.quality_information->'not_okay_details'->>'replaced_quantity_mt'")})
+          FILTER (WHERE m.quality_information->'not_okay_details'->>'replacement_raised' = 'true'), 0)
+          AS replacement_mt_raised
+      FROM public.material_received_information m
+      JOIN public.purchases p ON m.purchase_id = p.id
+      LEFT JOIN public.vendors_data vd ON p.vendor_id = vd.id
+      ${baseCondition}
+      ${searchCondition}
+      ${dateCondition}
+    `,
+        values
+      );
+
       return {
         rows: dataResult.rows,
         totalItems,
+        summary: toSummary(summaryResult.rows[0]),
       };
     } catch (err) {
       console.error("Error in fetching DEO quality confirmation data:", err.message);
@@ -1052,7 +1210,7 @@ class PurchaseService {
    * Fetch DEO Pending Quality Confirmation Data
    * From public.material_received_information where quality_information -> status IS NULL or not set
    */
-  getDEOPendingQualityConfirmationData = async ({ page = 1, pageSize = 10, search = "" }) => {
+  getDEOPendingQualityConfirmationData = async ({ page = 1, pageSize = 10, search = "", from = null, to = null }) => {
     try {
       const offset = (page - 1) * pageSize;
 
@@ -1076,6 +1234,13 @@ class PurchaseService {
       `;
       }
 
+      // Date range (IST days) on m.material_received_actual_date
+      const dateCondition = dateRangeCondition(
+        "m.material_received_actual_date",
+        { from, to },
+        values
+      );
+
       const baseCondition = `
       WHERE (
         m.quality_information IS NULL 
@@ -1096,6 +1261,7 @@ class PurchaseService {
       LEFT JOIN public.vendors_data vd ON p.vendor_id = vd.id
       ${baseCondition}
       ${searchCondition}
+      ${dateCondition}
     `;
 
       const countResult = await pool.query(countQuery, values);
@@ -1149,6 +1315,7 @@ class PurchaseService {
       LEFT JOIN public.vendors_data vd ON p.vendor_id = vd.id
       ${baseCondition}
       ${searchCondition}
+      ${dateCondition}
       ORDER BY
         m.created_at DESC,
         m.id DESC
@@ -1158,9 +1325,40 @@ class PurchaseService {
 
       const dataResult = await pool.query(dataQuery, dataValues);
 
+      // Card totals over the same filtered set (all pages). Overdue = past the quality check
+      // TAT (received + 2 working hours), counted with the same working-hours calendar.
+      const summaryResult = await pool.query(
+        `
+      SELECT m.material_received_qty_mt, m.material_received_actual_date
+      FROM public.material_received_information m
+      JOIN public.purchases p ON m.purchase_id = p.id
+      LEFT JOIN public.vendors_data vd ON p.vendor_id = vd.id
+      ${baseCondition}
+      ${searchCondition}
+      ${dateCondition}
+    `,
+        values
+      );
+      const nowMs = Date.now();
+      summaryResult.rows = [
+        summaryResult.rows.reduce(
+          (acc, r) => {
+            acc.pending += 1;
+            acc.mt_awaiting += Number(r.material_received_qty_mt) || 0;
+            const due = r.material_received_actual_date
+              ? addWorkingHours(r.material_received_actual_date, QUALITY_CHECK_WORKING_HOURS)
+              : null;
+            if (due && due.getTime() < nowMs) acc.overdue += 1;
+            return acc;
+          },
+          { pending: 0, mt_awaiting: 0, overdue: 0 }
+        ),
+      ];
+
       return {
         rows: dataResult.rows,
         totalItems,
+        summary: toSummary(summaryResult.rows[0]),
       };
     } catch (err) {
       console.error("Error in fetching DEO pending quality confirmation data:", err.message);
@@ -1374,9 +1572,52 @@ class PurchaseService {
   //   }
   // };
 
-  getDEOReplacementOrders = async () => {
-    try {
-      const query = `
+  // Replacement rows for the PPC replacement tabs: open (not inspected yet) or history (inspected).
+  // Without `page` it returns every row (old callers); with it, one page plus the card totals.
+  listReplacementRows = async ({ history, page = null, pageSize = 10, search = "", from = null, to = null }) => {
+    const values = [];
+    let condition = history
+      ? `m.status = 'Replacement' AND NULLIF(m.quality_information->>'status', '') IS NOT NULL`
+      : `m.status = 'Replacement' AND NULLIF(m.quality_information->>'status', '') IS NULL`;
+
+    const term = typeof search === "string" ? search.trim() : "";
+    if (term) {
+      values.push(`%${term}%`);
+      const ref = `$${values.length}`;
+      condition += ` AND (
+        m.id::text ILIKE ${ref}
+        OR m.purchase_id::text ILIKE ${ref}
+        OR v.vendor_name ILIKE ${ref}
+        OR p.material ILIKE ${ref}
+        OR p.purity ILIKE ${ref}
+        OR m.quality_information->>'status' ILIKE ${ref}
+        OR m.quality_information->>'replacement_type' ILIKE ${ref}
+        OR m.quality_information->>'parent_mrid' ILIKE ${ref}
+        OR p.accounts_info->'po_information_from_tally'->>'orderno' ILIKE ${ref}
+      )`;
+    }
+    // Open tab: when the replacement was raised. History tab: when it was inspected.
+    condition += dateRangeCondition(
+      history ? "(NULLIF(m.quality_information->>'status_updated_at', ''))::timestamptz" : "m.created_at",
+      { from, to },
+      values
+    );
+
+    const fromSql = `
+      FROM public.material_received_information m
+      LEFT JOIN public.purchases p ON m.purchase_id = p.id
+      LEFT JOIN public.vendors_data v ON p.vendor_id = v.id
+      WHERE ${condition}`;
+
+    const paged = page !== null && page !== undefined;
+    const dataValues = [...values];
+    let limitSql = "";
+    if (paged) {
+      dataValues.push(pageSize, (page - 1) * pageSize);
+      limitSql = `LIMIT $${dataValues.length - 1} OFFSET $${dataValues.length}`;
+    }
+
+    const query = `
       SELECT
         m.id,
         m.id AS receiving_id,
@@ -1438,99 +1679,47 @@ class PurchaseService {
           ),
           '[]'::json
         ) AS material_received_entries
-      FROM public.material_received_information m
-      LEFT JOIN public.purchases p ON m.purchase_id = p.id
-      LEFT JOIN public.vendors_data v ON p.vendor_id = v.id
-      WHERE m.status = 'Replacement'
-        AND (
-          m.quality_information->>'status' IS NULL
-          OR m.quality_information->>'status' = ''
-        )
+      ${fromSql}
       ORDER BY m.created_at DESC, m.id DESC
+      ${limitSql}
     `;
+    const { rows } = await pool.query(query, dataValues);
+    if (!paged) return rows;
 
-      const { rows } = await pool.query(query);
-      return rows;
+    const summarySql = history
+      ? `SELECT
+          COUNT(*) AS total_items,
+          COUNT(*) AS completed,
+          COALESCE(SUM(m.material_received_qty_mt), 0) AS replaced_mt,
+          COUNT(*) FILTER (WHERE m.quality_information->>'status' = 'Okay') AS okay,
+          COUNT(*) FILTER (WHERE m.quality_information->>'status' = 'Not Okay') AS not_okay
+        ${fromSql}`
+      : `SELECT
+          COUNT(*) AS total_items,
+          COUNT(*) AS open,
+          COUNT(*) FILTER (WHERE ${REPLACEMENT_STATE} = 'Awaiting Dispatch') AS awaiting_dispatch,
+          COUNT(*) FILTER (WHERE ${REPLACEMENT_STATE} = 'In Transit') AS in_transit,
+          COUNT(*) FILTER (WHERE ${REPLACEMENT_STATE} = 'Received') AS received,
+          COUNT(*) FILTER (WHERE ${REPLACEMENT_OVERDUE}) AS overdue,
+          COALESCE(SUM(m.material_received_qty_mt), 0) AS replacement_mt
+        ${fromSql}`;
+    const summaryResult = await pool.query(summarySql, values);
+    const { total_items: totalItems, ...summary } = toSummary(summaryResult.rows[0]);
+    return { rows, totalItems, summary };
+  };
+
+  getDEOReplacementOrders = async (options = {}) => {
+    try {
+      return await this.listReplacementRows({ ...options, history: false });
     } catch (err) {
       console.error("Error fetching DEO replacement orders:", err.message);
       throw err;
     }
   };
 
-  getDEOReplacementOrderHistory = async () => {
+  getDEOReplacementOrderHistory = async (options = {}) => {
     try {
-      const query = `
-      SELECT
-        m.id,
-        m.id AS receiving_id,
-        m.purchase_id,
-        m.rate,
-        m.status,
-        m.geo_tagged_images,
-        m.created_at,
-        m.material_received_qty_mt,
-        m.balance,
-        m.material_received_planned_date,
-        m.material_received_actual_date,
-        m.quality_information,
-        m.quality_information->>'parent_mrid' AS parent_mrid,
-        m.replacement_material_information,
-        v.vendor_name,
-        v.id AS vendor_id,
-        p.material,
-        p.purity,
-        p.purchase_type,
-        p.order_status,
-        -- PO context for the view modal cards
-        p.quantity AS po_quantity,
-        p.purchased_by,
-        p.payment_terms,
-        to_char(p.material_receive_date, 'YYYY-MM-DD') AS material_receive_date, p.created_at AS po_created_at,
-        p.accounts_info,
-        p.accounts_info->'po_information_from_tally'->>'orderno' AS po_order_no,
-        p.accounts_info->'po_information_from_tally'->>'pdf_url' AS po_pdf_url,
-        -- Original (non-replacement) receipts of this PO, same shape as other PPC queries
-        COALESCE(
-          (
-            SELECT json_agg(
-              json_build_object(
-                'id', e.id,
-                'purchase_id', e.purchase_id,
-                'rate', e.rate,
-                'status', e.status,
-                'material_received_qty_mt', e.material_received_qty_mt,
-                'material_recieved_qty', e.material_received_qty_mt,
-                'balance', e.balance,
-                'material_received_planned_date', e.material_received_planned_date,
-                'material_receive_date_planned', e.material_received_planned_date,
-                'material_received_actual_date', e.material_received_actual_date,
-                'material_receive_date_actual', e.material_received_actual_date,
-                'dispatch_info', e.geo_tagged_images->'dispatch_info',
-                'replacement_material_information', e.replacement_material_information,
-                'geo_tagged_images', e.geo_tagged_images,
-                'quality_information', e.quality_information,
-                'created_at', e.created_at,
-                'dispatched_quantity', e.dispatched_quantity,
-                'invoice_no', e.invoice_no,
-                'documents', e.documents
-              ) ORDER BY e.created_at ASC
-            )
-            FROM public.material_received_information e
-            WHERE e.purchase_id = m.purchase_id
-              AND e.status IS DISTINCT FROM 'Replacement'
-          ),
-          '[]'::json
-        ) AS material_received_entries
-      FROM public.material_received_information m
-      LEFT JOIN public.purchases p ON m.purchase_id = p.id
-      LEFT JOIN public.vendors_data v ON p.vendor_id = v.id
-      WHERE m.status = 'Replacement'
-        AND NULLIF(m.quality_information->>'status', '') IS NOT NULL
-      ORDER BY m.created_at DESC, m.id DESC
-    `;
-
-      const { rows } = await pool.query(query);
-      return rows;
+      return await this.listReplacementRows({ ...options, history: true });
     } catch (err) {
       console.error("Error fetching DEO replacement order history:", err.message);
       throw err;
@@ -1788,7 +1977,7 @@ class PurchaseService {
   };
 
   // 2. NEW: Fetch Dispatched entries waiting for Material Receiving
-  getPendingReceivingData = async ({ page = 1, pageSize = 10, search = "" }) => {
+  getPendingReceivingData = async ({ page = 1, pageSize = 10, search = "", from = null, to = null }) => {
     try {
       const offset = (page - 1) * pageSize;
       const values = [];
@@ -1816,6 +2005,13 @@ class PurchaseService {
       `;
       }
 
+      // Date range (IST days) on m.created_at
+      const dateCondition = dateRangeCondition(
+        "m.created_at",
+        { from, to },
+        values
+      );
+
       const baseCondition = `
       WHERE m.status = 'Dispatched'
         AND m.material_received_qty_mt IS NULL
@@ -1828,6 +2024,7 @@ class PurchaseService {
       LEFT JOIN public.vendors_data vd ON p.vendor_id = vd.id
       ${baseCondition}
       ${searchCondition}
+      ${dateCondition}
     `;
       const countResult = await pool.query(countQuery, values);
       const totalItems = countResult.rows[0].total_items;
@@ -1905,15 +2102,35 @@ class PurchaseService {
       LEFT JOIN public.vendors_data vd ON p.vendor_id = vd.id
       ${baseCondition}
       ${searchCondition}
+      ${dateCondition}
       ORDER BY m.created_at DESC, m.id DESC
       LIMIT $${limitParam}
       OFFSET $${offsetParam}
     `;
 
       const dataResult = await pool.query(dataQuery, dataValues);
+
+      // Card totals over the same filtered set (all pages)
+      const summaryResult = await pool.query(
+        `
+      SELECT
+        COUNT(*) AS in_transit,
+        COALESCE(SUM(m.dispatched_quantity), 0) AS dispatched_mt,
+        COUNT(*) FILTER (WHERE ${RECEIVE_PLANNED_DATE} < ${TODAY_IST}) AS overdue
+      FROM public.material_received_information m
+      JOIN public.purchases p ON m.purchase_id = p.id
+      LEFT JOIN public.vendors_data vd ON p.vendor_id = vd.id
+      ${baseCondition}
+      ${searchCondition}
+      ${dateCondition}
+    `,
+        values
+      );
+
       return {
         rows: dataResult.rows,
         totalItems,
+        summary: toSummary(summaryResult.rows[0]),
       };
     } catch (err) {
       console.error("Error in getPendingReceivingData service:", err.message);
@@ -2058,7 +2275,7 @@ class PurchaseService {
     }
   };
 
-  getReceivingHistoryData = async ({ page = 1, pageSize = 10, search = "" }) => {
+  getReceivingHistoryData = async ({ page = 1, pageSize = 10, search = "", from = null, to = null }) => {
     try {
       const offset = (page - 1) * pageSize;
       const values = [];
@@ -2086,13 +2303,25 @@ class PurchaseService {
       `;
       }
 
+      // Date range (IST days) on the receipt time
+      const dateCondition = dateRangeCondition(
+        "r.material_received_actual_date",
+        { from, to },
+        values
+      );
+      const outerWhere = searchCondition
+        ? `${searchCondition} ${dateCondition}`
+        : dateCondition
+          ? `WHERE TRUE ${dateCondition}`
+          : "";
+
       const dataValues = [...values];
       dataValues.push(pageSize);
       const limitParam = dataValues.length;
       dataValues.push(offset);
       const offsetParam = dataValues.length;
 
-      const query = `
+      const receivedEntriesCte = `
       WITH received_entries AS (
         SELECT
           m.id,
@@ -2136,12 +2365,16 @@ class PurchaseService {
         LEFT JOIN public.vendors_data vd ON p.vendor_id = vd.id
         WHERE m.material_received_actual_date IS NOT NULL
       )
+`;
+
+      const query = `
+      ${receivedEntriesCte}
 
       SELECT
         r.*,
         COUNT(*) OVER()::INTEGER AS total_items
       FROM received_entries r
-      ${searchCondition}
+      ${outerWhere}
       ORDER BY
         r.material_received_actual_date DESC,
         r.id DESC
@@ -2154,7 +2387,27 @@ class PurchaseService {
       const totalItems = dataResult.rows.length > 0 ? dataResult.rows[0].total_items : 0;
       const rows = dataResult.rows.map(({ total_items, ...rest }) => rest);
 
-      return { rows, totalItems };
+      // Card totals over the same filtered set (all pages). Late = received after the planned
+      // date (the PO's date for consignments, the chosen date for replacements).
+      const summaryResult = await pool.query(
+        `
+      ${receivedEntriesCte}
+      SELECT
+        COUNT(*) AS receipts,
+        COALESCE(SUM(r.material_received_qty_mt), 0) AS received_mt,
+        COUNT(*) FILTER (
+          WHERE ${istDate("r.material_received_actual_date")} > (CASE
+            WHEN r.status = 'Replacement' THEN ${istDate("r.material_received_planned_date")}
+            ELSE COALESCE(r.material_receive_date::date, ${istDate("r.material_received_planned_date")})
+          END)
+        ) AS late
+      FROM received_entries r
+      ${outerWhere}
+    `,
+        values
+      );
+
+      return { rows, totalItems, summary: toSummary(summaryResult.rows[0]) };
     } catch (err) {
       console.error("Error in getReceivingHistoryData service:", err.message);
       throw err;

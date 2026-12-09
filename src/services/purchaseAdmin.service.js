@@ -1,6 +1,14 @@
 // Read-only purchase reporting for the Admin dashboard ("Purchase Overview").
 // Every money value comes from Tally (purchase_details_tally); nothing is calculated here.
 import pool from "../config/database.js";
+import {
+  REPLACEMENT_OVERDUE,
+  REPLACEMENT_PLANNED_DATE,
+  REPLACEMENT_STATE,
+  TODAY_IST,
+  isIsoDate,
+  istDate,
+} from "../utils/helpers/purchaseFilters.js";
 
 const MAX_PAGE_SIZE = 100;
 const DEFAULT_PAGE_SIZE = 10;
@@ -26,8 +34,6 @@ const TALLY_CN_DN_URL = `COALESCE(
   m.purchase_details_tally->>'cn_dn_document_url'
 )`;
 
-const TODAY_IST = `(now() AT TIME ZONE 'Asia/Kolkata')::date`;
-const istDate = (expr) => `((${expr}) AT TIME ZONE 'Asia/Kolkata')::date`;
 
 // Material receive TAT: planned = the date entered on the PO (consignment copy only if the PO has none)
 const RECEIVE_PLANNED_DATE = `COALESCE(p.material_receive_date, ${istDate("m.material_received_planned_date")})`;
@@ -71,23 +77,6 @@ const RECEIPT_STATE = `(CASE
   ELSE 'Awaiting Receipt'
 END)`;
 
-// Replacement row lifecycle: raised -> dispatched -> received in-house -> inspected
-const REPLACEMENT_PLANNED_DATE = `COALESCE(
-  NULLIF(m.quality_information->>'replacement_planned_date', ''),
-  to_char(m.material_received_planned_date AT TIME ZONE 'Asia/Kolkata', 'YYYY-MM-DD')
-)`;
-const REPLACEMENT_STATE = `(CASE
-  WHEN m.quality_information->>'status' IN ('Okay', 'Not Okay') THEN 'Inspected'
-  WHEN m.replacement_material_information ? 'inhouse_replacement_info' THEN 'Received'
-  WHEN COALESCE(m.geo_tagged_images ? 'dispatch_info', false)
-    OR COALESCE(m.replacement_material_information ? 'dispatch_info', false) THEN 'In Transit'
-  ELSE 'Awaiting Dispatch'
-END)`;
-const REPLACEMENT_OVERDUE = `(m.quality_information->>'status' IS NULL
-  AND NOT COALESCE(m.replacement_material_information ? 'inhouse_replacement_info', false)
-  AND ${REPLACEMENT_PLANNED_DATE} IS NOT NULL
-  AND (${REPLACEMENT_PLANNED_DATE})::date < ${TODAY_IST})`;
-
 const toPagination = (page, pageSize, totalItems) => {
   const totalPages = Math.max(1, Math.ceil(totalItems / pageSize));
   return {
@@ -106,7 +95,6 @@ const readPaging = ({ page, limit }) => {
   return { page: safePage, pageSize: safeLimit, offset: (safePage - 1) * safeLimit };
 };
 
-const isIsoDate = (value) => typeof value === "string" && /^\d{4}-\d{2}-\d{2}$/.test(value);
 
 /** Collects WHERE clauses and positional params */
 class Filters {
