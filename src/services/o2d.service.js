@@ -6526,55 +6526,80 @@ class O2dService {
     }
   }
 
+  // async getSalesTeamDashboardPendingOrdersData(userId) {
+  //   try {
+  //     const query = `
+  //       SELECT
+  //           -- Pending Metrics
+  //           COUNT(*) FILTER (
+  //               WHERE
+  //                   dispatch_info->>'dispatch_type'
+  //                       IS DISTINCT FROM 'Dispatched'
+  //                   AND dispatch_info->>'dispatch_type'
+  //                       IS DISTINCT FROM 'Order Cancel'
+  //                   AND NOT EXISTS (
+  //                       SELECT 1
+  //                       FROM jsonb_array_elements(
+  //                           CASE
+  //                               WHEN jsonb_typeof(dispatch_info->'history') = 'array'
+  //                               THEN dispatch_info->'history'
+  //                               ELSE '[]'::jsonb
+  //                           END
+  //                       ) AS h
+  //                       WHERE h->>'dispatch_type' = 'Dispatched'
+  //                   )
+  //           ) AS total_pending_orders,
+
+  //           COALESCE(SUM(quantity_mt) FILTER (
+  //               WHERE
+  //                   dispatch_info->>'dispatch_type'
+  //                       IS DISTINCT FROM 'Dispatched'
+  //                   AND dispatch_info->>'dispatch_type'
+  //                       IS DISTINCT FROM 'Order Cancel'
+  //                   AND NOT EXISTS (
+  //                       SELECT 1
+  //                       FROM jsonb_array_elements(
+  //                           CASE
+  //                               WHEN jsonb_typeof(dispatch_info->'history') = 'array'
+  //                               THEN dispatch_info->'history'
+  //                               ELSE '[]'::jsonb
+  //                           END
+  //                       ) AS h
+  //                       WHERE h->>'dispatch_type' = 'Dispatched'
+  //                   )
+  //           ), 0) AS total_pending_quantity_mt
+
+  //       FROM public.sales_orders
+
+  //       -- Global filter for credit limit approval
+  //       WHERE credit_limit_info->>'credit_limit_request_approval_status'
+  //             IS DISTINCT FROM 'false'
+  //         AND LOWER(BTRIM(COALESCE(rod_size, ''))) <> 'dross';
+  //     `;
+
+  //     const { rows } = await pool.query(query, []);
+  //     return rows;
+  //   } catch (error) {
+  //     throw error;
+  //   }
+  // }
+
   async getSalesTeamDashboardPendingOrdersData(userId) {
     try {
       const query = `
         SELECT
-            -- Pending Metrics
-            COUNT(*) FILTER (
-                WHERE
-                    dispatch_info->>'dispatch_type'
-                        IS DISTINCT FROM 'Dispatched'
-                    AND dispatch_info->>'dispatch_type'
-                        IS DISTINCT FROM 'Order Cancel'
-                    AND NOT EXISTS (
-                        SELECT 1
-                        FROM jsonb_array_elements(
-                            CASE
-                                WHEN jsonb_typeof(dispatch_info->'history') = 'array'
-                                THEN dispatch_info->'history'
-                                ELSE '[]'::jsonb
-                            END
-                        ) AS h
-                        WHERE h->>'dispatch_type' = 'Dispatched'
-                    )
-            ) AS total_pending_orders,
-
-            COALESCE(SUM(quantity_mt) FILTER (
-                WHERE
-                    dispatch_info->>'dispatch_type'
-                        IS DISTINCT FROM 'Dispatched'
-                    AND dispatch_info->>'dispatch_type'
-                        IS DISTINCT FROM 'Order Cancel'
-                    AND NOT EXISTS (
-                        SELECT 1
-                        FROM jsonb_array_elements(
-                            CASE
-                                WHEN jsonb_typeof(dispatch_info->'history') = 'array'
-                                THEN dispatch_info->'history'
-                                ELSE '[]'::jsonb
-                            END
-                        ) AS h
-                        WHERE h->>'dispatch_type' = 'Dispatched'
-                    )
-            ), 0) AS total_pending_quantity_mt
-
+            COUNT(*) AS total_pending_orders,
+            COALESCE(SUM(quantity_mt), 0) AS total_pending_quantity_mt
         FROM public.sales_orders
+        WHERE
+            vehicle_arrangement->>'actual_deliver_date' IS NULL
 
-        -- Global filter for credit limit approval
-        WHERE credit_limit_info->>'credit_limit_request_approval_status'
-              IS DISTINCT FROM 'false'
-          AND LOWER(BTRIM(COALESCE(rod_size, ''))) <> 'dross';
+            AND credit_limit_info->>'credit_limit_request_approval_status'
+                IS DISTINCT FROM 'false'
+
+            AND LOWER(BTRIM(COALESCE(rod_size, ''))) <> 'dross'
+
+            AND dispatch_info ->>'dispatch_type' IS DISTINCT FROM 'Order Cancel';
       `;
 
       const { rows } = await pool.query(query, []);
@@ -6600,7 +6625,55 @@ class O2dService {
     }
   }
 
-  async getSalesTeamDashboardPendingDispatchOverview(userId) {
+  // async getSalesTeamDashboardPendingDispatchOverview(userId) {
+  //   try {
+  //     const query = `
+  //     SELECT
+  //       delivery_date,
+  //       json_agg(
+  //         json_build_object(
+  //           'client_name', client_name,
+  //           'quantity_mt', quantity_mt,
+  //           'bundle', quantity_mt / 3.0,
+  //           'orderno', sale_order_generation->'sale_order_details'->>'orderno'
+  //         )
+  //         ORDER BY client_name
+  //       ) AS client_orders,
+  //       COUNT(*) AS pending_orders,
+  //       COALESCE(SUM(quantity_mt), 0) AS quantity_mt
+  //     FROM public.sales_orders
+  //     WHERE
+  //       vehicle_arrangement->>'actual_deliver_date' IS NULL
+
+  //       AND credit_limit_info->>'credit_limit_request_approval_status'
+  //           IS DISTINCT FROM 'false'
+
+  //       AND LOWER(BTRIM(COALESCE(rod_size, ''))) <> 'dross'
+
+  //       AND NOT EXISTS (
+  //         SELECT 1
+  //         FROM jsonb_array_elements(
+  //           CASE
+  //             WHEN jsonb_typeof(dispatch_info->'history') = 'array'
+  //             THEN dispatch_info->'history'
+  //             ELSE '[]'::jsonb
+  //           END
+  //         ) AS h
+  //         WHERE h->>'dispatch_type' = 'Dispatched'
+  //       )
+
+  //     GROUP BY delivery_date
+  //     ORDER BY delivery_date;
+  //   `;
+
+  //     const { rows } = await pool.query(query, []);
+  //     return rows;
+  //   } catch (error) {
+  //     throw error;
+  //   }
+  // }
+
+  async getSalesTeamDashboardPendingDispatchOverview() {
     try {
       const query = `
       SELECT
@@ -6618,30 +6691,14 @@ class O2dService {
         COALESCE(SUM(quantity_mt), 0) AS quantity_mt
       FROM public.sales_orders
       WHERE
-        delivery_and_weight->>'actual_delivery_timestamp' IS NULL
+        vehicle_arrangement->>'actual_deliver_date' IS NULL
 
         AND credit_limit_info->>'credit_limit_request_approval_status'
             IS DISTINCT FROM 'false'
 
         AND LOWER(BTRIM(COALESCE(rod_size, ''))) <> 'dross'
 
-        AND dispatch_info->>'dispatch_type'
-            IS DISTINCT FROM 'Dispatched'
-
-        AND dispatch_info->>'dispatch_type'
-            IS DISTINCT FROM 'Order Cancel'
-
-        AND NOT EXISTS (
-          SELECT 1
-          FROM jsonb_array_elements(
-            CASE
-              WHEN jsonb_typeof(dispatch_info->'history') = 'array'
-              THEN dispatch_info->'history'
-              ELSE '[]'::jsonb
-            END
-          ) AS h
-          WHERE h->>'dispatch_type' = 'Dispatched'
-        )
+        AND dispatch_info ->>'dispatch_type' IS DISTINCT FROM 'Order Cancel'
 
       GROUP BY delivery_date
       ORDER BY delivery_date;
