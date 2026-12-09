@@ -2639,7 +2639,13 @@ class O2dService {
     }
   }
 
-  async getInvoiceExecutiveCompletedData(userId, page = 1, requestedPageSize = 25, search = "") {
+  async getInvoiceExecutiveCompletedData(
+    userId,
+    page = 1,
+    requestedPageSize = 25,
+    search = "",
+    missingPdf = false
+  ) {
     try {
       const requestedPage = Number(page);
       const safePage = Number.isInteger(requestedPage) && requestedPage > 0 ? requestedPage : 1;
@@ -2650,24 +2656,44 @@ class O2dService {
           : 25;
       const offset = (safePage - 1) * pageSize;
       const searchTerm = String(search).trim();
-      const searchClause = searchTerm
-        ? " AND (client_name ILIKE $1 OR sales_person_name ILIKE $1)"
-        : "";
-      const filterValues = searchTerm ? [`%${searchTerm}%`] : [];
+      const filters = [];
+      const filterValues = [];
+      if (searchTerm) {
+        filterValues.push(`%${searchTerm}%`);
+        filters.push(
+          `(client_name ILIKE $${filterValues.length} OR sales_person_name ILIKE $${filterValues.length})`
+        );
+      }
+      if (String(missingPdf).toLowerCase() === "true") {
+        filters.push(`
+          EXISTS (
+            SELECT 1
+            FROM jsonb_array_elements(
+              CASE
+                WHEN jsonb_typeof(invoice_and_dispatch->'invoices') = 'array'
+                  THEN invoice_and_dispatch->'invoices'
+                ELSE '[]'::jsonb
+              END
+            ) AS invoice_entry(invoice_data)
+            WHERE NULLIF(BTRIM(invoice_entry.invoice_data->>'invoice_url'), '') IS NULL
+          )
+        `);
+      }
+      const filterClause = filters.length > 0 ? ` AND ${filters.join(" AND ")}` : "";
       const limitParameter = filterValues.length + 1;
-      const searchPredicate = searchTerm
-        ? "client_name ILIKE $1 OR sales_person_name ILIKE $1"
-        : "TRUE";
       const query = `
         SELECT * FROM public.sales_orders
         WHERE invoice_and_dispatch->>'invoice_completed_at' IS NOT NULL
-          ${searchClause}
+          ${filterClause}
         ORDER BY id DESC
         LIMIT $${limitParameter} OFFSET $${limitParameter + 1}
       `;
       const countQuery = `
         SELECT COUNT(*) AS total_count,
-          COUNT(*) FILTER (WHERE ${searchPredicate}) AS total_items
+          COUNT(*) FILTER (
+            WHERE invoice_and_dispatch->>'invoice_completed_at' IS NOT NULL
+              ${filterClause}
+          ) AS total_items
         FROM public.sales_orders
         WHERE invoice_and_dispatch->>'invoice_completed_at' IS NOT NULL
       `;
