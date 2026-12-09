@@ -790,6 +790,12 @@ class PurchaseController {
         });
       }
 
+      // Reject a duplicate invoice before uploading proofs (the save checks again in its transaction)
+      await purchaseService.assertDispatchInvoiceAvailable({
+        purchaseId,
+        invoiceNo: trimmedInvoiceNumber,
+      });
+
       const companyName = process.env.COMPANY_NAME || "default-company";
       const proofs = await uploadDispatchProofs(
         files,
@@ -1078,6 +1084,9 @@ class PurchaseController {
         if (proofError) {
           return badRequest(proofError);
         }
+
+        // Reject a duplicate invoice before uploading proofs (the save checks again in its transaction)
+        await purchaseService.assertDispatchInvoiceAvailable({ receivingId, invoiceNo: invoiceNumber });
 
         const proofs = await uploadDispatchProofs(files, `${basePath}/dispatch`);
 

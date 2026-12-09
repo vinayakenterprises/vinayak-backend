@@ -13,6 +13,7 @@ import {
   REPLACEMENT_OVERDUE,
   REPLACEMENT_STATE,
   TODAY_IST,
+  assertInvoiceUniqueForVendorFY,
   dateRangeCondition,
   istDate,
   toSummary,
@@ -1913,6 +1914,22 @@ class PurchaseService {
   };
 
   // 1. NEW: Step 1 - Insert Dispatched row (material_received_qty_mt and balance stay NULL)
+  // Early duplicate-invoice check, before proofs are uploaded. The saves repeat it inside their
+  // transaction (with the lock), so this one only saves a wasted upload.
+  // Normal dispatch passes purchaseId; replacement dispatch passes receivingId (its own row).
+  assertDispatchInvoiceAvailable = async ({ purchaseId = null, receivingId = null, invoiceNo }) => {
+    let poId = purchaseId;
+    if (!poId && receivingId) {
+      const { rows } = await pool.query(
+        "SELECT purchase_id FROM public.material_received_information WHERE id = $1",
+        [receivingId]
+      );
+      poId = rows[0]?.purchase_id ?? null;
+    }
+    if (!poId) return;
+    await assertInvoiceUniqueForVendorFY(pool, { purchaseId: poId, invoiceNo, excludeId: receivingId });
+  };
+
   addVehicleDispatchEntry = async ({
     purchaseId,
     proofs,
@@ -1936,6 +1953,9 @@ class PurchaseService {
         throw new Error(`Purchase order #${purchaseId} not found`);
       }
       const purchase = getRes.rows[0];
+
+      // One receipt per vendor invoice number per financial year
+      await assertInvoiceUniqueForVendorFY(client, { purchaseId, invoiceNo: invoice_number });
 
       const resolvedRate = Number.isFinite(parseFloat(rate))
         ? parseFloat(rate)
@@ -2496,6 +2516,7 @@ class PurchaseService {
         `
         SELECT
           id,
+          purchase_id,
           status,
           material_received_qty_mt,
           geo_tagged_images,
@@ -2513,6 +2534,15 @@ class PurchaseService {
       }
       if (String(row.status || "").toLowerCase() !== "replacement") {
         throw new BadRequestError(`Entry #${receivingId} is not a replacement order`);
+      }
+
+      // One receipt per vendor invoice number per financial year (this row's own number may be re-saved)
+      if (section === "dispatch_info") {
+        await assertInvoiceUniqueForVendorFY(client, {
+          purchaseId: row.purchase_id,
+          invoiceNo: payload.invoice_number,
+          excludeId: row.id,
+        });
       }
 
       const existing =
