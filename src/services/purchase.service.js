@@ -8,6 +8,7 @@ import {
 } from "../utils/helpers/helper-functions.js";
 import uploadFileToS3 from "../utils/helpers/uploadSOToS3.js";
 import { BadRequestError, NotFoundError } from "../errors/customErrors.js";
+import { toPlannedDueAt, toReceivedAt } from "../utils/helpers/purchaseDates.js";
 
 class PurchaseService {
   // Fetch vendors list (id and vendor_name)
@@ -143,7 +144,7 @@ class PurchaseService {
           p.quantity,
           p.rate,
           ROUND((p.quantity * p.rate)::numeric, 2) AS total_amount,
-          p.material_receive_date,
+          to_char(p.material_receive_date, 'YYYY-MM-DD') AS material_receive_date,
           p.payment_terms,
           p.purchased_by,
           p.remarks,
@@ -172,7 +173,27 @@ class PurchaseService {
                 AND m.quality_information->'not_okay_details'->>'replacement_raised' = 'true'
             ),
             '[]'::json
-          ) AS replacement_entries
+          ) AS replacement_entries,
+
+          -- Consignments and replacements of this PO with the fields their TATs need (purchaseTats.js)
+          COALESCE(
+            (
+              SELECT json_agg(
+                json_build_object(
+                  'id', m.id,
+                  'status', m.status,
+                  'material_received_actual_date', m.material_received_actual_date,
+                  'material_received_planned_date', m.material_received_planned_date,
+                  'quality_information', m.quality_information,
+                  'replacement_material_information', m.replacement_material_information
+                )
+                ORDER BY m.id
+              )
+              FROM public.material_received_information m
+              WHERE m.purchase_id = p.id
+            ),
+            '[]'::json
+          ) AS tat_entries
 
         FROM public.purchases p
         LEFT JOIN public.vendors_data v ON p.vendor_id = v.id
@@ -1000,7 +1021,7 @@ class PurchaseService {
         p.purchased_by,
         p.remarks AS po_remarks,
         p.order_status,
-        p.material_receive_date,
+        to_char(p.material_receive_date, 'YYYY-MM-DD') AS material_receive_date, p.created_at AS po_created_at,
         p.payment_terms,
         p.accounts_info,
         -- Vendor Information
@@ -1123,7 +1144,7 @@ class PurchaseService {
         p.purchased_by,
         p.remarks AS po_remarks,
         p.order_status,
-        p.material_receive_date,
+        to_char(p.material_receive_date, 'YYYY-MM-DD') AS material_receive_date, p.created_at AS po_created_at,
         p.payment_terms,
         p.accounts_info,
         -- Vendor Information
@@ -1219,6 +1240,16 @@ class PurchaseService {
       }
 
       const parentRow = checkRes.rows[0];
+
+      // A replacement can only be inspected once it has been received in-house
+      if (
+        parentRow.status === "Replacement" &&
+        !parentRow.replacement_material_information?.inhouse_replacement_info
+      ) {
+        throw new BadRequestError(
+          `Replacement #${parentRow.id} has not been received in-house yet. Record its In-house Receiving first.`
+        );
+      }
 
       // Begin atomic transaction
       await client.query("BEGIN");
@@ -1377,7 +1408,7 @@ class PurchaseService {
         p.quantity AS po_quantity,
         p.purchased_by,
         p.payment_terms,
-        p.material_receive_date,
+        to_char(p.material_receive_date, 'YYYY-MM-DD') AS material_receive_date, p.created_at AS po_created_at,
         p.accounts_info,
         p.accounts_info->'po_information_from_tally'->>'orderno' AS po_order_no,
         p.accounts_info->'po_information_from_tally'->>'pdf_url' AS po_pdf_url,
@@ -1461,7 +1492,7 @@ class PurchaseService {
         p.quantity AS po_quantity,
         p.purchased_by,
         p.payment_terms,
-        p.material_receive_date,
+        to_char(p.material_receive_date, 'YYYY-MM-DD') AS material_receive_date, p.created_at AS po_created_at,
         p.accounts_info,
         p.accounts_info->'po_information_from_tally'->>'orderno' AS po_order_no,
         p.accounts_info->'po_information_from_tally'->>'pdf_url' AS po_pdf_url,
@@ -1648,7 +1679,7 @@ class PurchaseService {
       await client.query("BEGIN");
 
       const getQuery = `
-      SELECT id, rate, material_receive_date, order_status
+      SELECT id, rate, to_char(material_receive_date, 'YYYY-MM-DD') AS material_receive_date, order_status
       FROM public.purchases
       WHERE id = $1
     `;
@@ -1701,8 +1732,10 @@ class PurchaseService {
         JSON.stringify(geo_tagged_images),
         JSON.stringify(documents || {}),
         parseFloat(dispatched_quantity),
-        material_receive_date_planned || null,
-        purchase.material_receive_date || null,
+        // Material receive TAT is planned on the date entered when the PO was created;
+        // the form's copy is only a fallback for POs without one
+        toPlannedDueAt(purchase.material_receive_date),
+        toPlannedDueAt(material_receive_date_planned),
         invoice_number || null,
       ];
 
@@ -1834,7 +1867,7 @@ class PurchaseService {
         p.purchased_by,
         p.remarks,
         p.order_status,
-        p.material_receive_date,
+        to_char(p.material_receive_date, 'YYYY-MM-DD') AS material_receive_date, p.created_at AS po_created_at,
         p.payment_terms,
         p.accounts_info,
         -- Vendor Information
@@ -1952,7 +1985,7 @@ class PurchaseService {
         status = $2,
         material_received_qty_mt = $3,
         balance = $4,
-        material_received_planned_date = COALESCE($5::timestamptz, material_received_planned_date),
+        material_received_planned_date = COALESCE(material_received_planned_date, $5::timestamptz),
         material_received_actual_date = COALESCE($6::timestamptz, CURRENT_TIMESTAMP),
         documents = $7
       WHERE id = $8
@@ -1964,8 +1997,10 @@ class PurchaseService {
         finalStatus,
         parsedQty,
         parsedBalance,
-        material_receive_date_planned || null,
-        material_receive_date_actual || null,
+        // Planned was set at dispatch; this only fills it for rows that never had one
+        toPlannedDueAt(material_receive_date_planned),
+        // Receipt time (not just the date): the Quality Check TAT counts from it
+        toReceivedAt(material_receive_date_actual),
         JSON.stringify(updatedDocuments),
         receivingId,
       ]);
@@ -2078,6 +2113,7 @@ class PurchaseService {
           m.documents,
           m.invoice_no,
           m.purchase_details_tally,
+          m.quality_information,
           m.created_at,
 
           -- Purchase Order Information
@@ -2090,7 +2126,7 @@ class PurchaseService {
           p.purchased_by,
           p.remarks,
           p.order_status,
-          p.material_receive_date,
+          to_char(p.material_receive_date, 'YYYY-MM-DD') AS material_receive_date, p.created_at AS po_created_at,
           p.payment_terms,
           p.accounts_info,
 
@@ -2190,16 +2226,24 @@ class PurchaseService {
         sectionData.balance = Number(balance.toFixed(2));
       }
 
+      // In-house receipt also fills the row's receipt time, like a normal consignment:
+      // Replacement Receive TAT and the replacement's Quality Check TAT both read it
+      const receivedAt =
+        section === "inhouse_replacement_info"
+          ? toReceivedAt(payload.material_receive_date_actual)
+          : null;
+
       const { rows: updatedRows } = await client.query(
         `
         UPDATE public.material_received_information
         SET replacement_material_information =
             COALESCE(replacement_material_information, '{}'::jsonb)
-            || jsonb_build_object($2::text, $3::jsonb)
+            || jsonb_build_object($2::text, $3::jsonb),
+            material_received_actual_date = COALESCE($4::timestamptz, material_received_actual_date)
         WHERE id = $1
         RETURNING *
       `,
-        [receivingId, section, JSON.stringify(sectionData)]
+        [receivingId, section, JSON.stringify(sectionData), receivedAt]
       );
 
       await client.query("COMMIT");
