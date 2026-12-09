@@ -2,6 +2,28 @@ import purchaseService from "../services/purchase.service.js";
 import { HTTP_STATUS } from "../utils/constants.js";
 import uploadFileToS3 from "../utils/helpers/uploadSOToS3.js";
 import { uploadDispatchProofs, validateDispatchProofFiles } from "../utils/helpers/dispatchProofs.js";
+import { readDateRange } from "../utils/helpers/purchaseFilters.js";
+
+// Optional paging for list endpoints that used to return everything: null page = full list
+const readOptionalPaging = (req) => {
+  const raw = req.body?.page ?? req.query?.page;
+  if (raw === undefined || raw === null || raw === "") return { page: null, pageSize: 10 };
+  const page = Math.max(1, parseInt(raw, 10) || 1);
+  const pageSize = Math.max(
+    1,
+    Math.min(100, parseInt(req.body?.pageSize ?? req.query?.pageSize, 10) || 10)
+  );
+  return { page, pageSize };
+};
+
+const toPaginationMeta = (page, pageSize, totalItems) => ({
+  page,
+  pageSize,
+  totalItems,
+  totalPages: Math.ceil(totalItems / pageSize),
+  hasNextPage: page * pageSize < totalItems,
+  hasPreviousPage: page > 1,
+});
 
 class PurchaseController {
   // GET: Fetch vendors
@@ -71,8 +93,20 @@ class PurchaseController {
   // GET: Fetch all purchases
   getPurchases = async (req, res, next) => {
     try {
-      const purchases = await purchaseService.getPurchases();
-      return res.status(200).json({ success: true, data: purchases });
+      const { page, pageSize } = readOptionalPaging(req);
+      const search = String(req.body?.search ?? req.query?.search ?? "").trim();
+      const type = String(req.body?.type ?? req.query?.type ?? "").trim();
+      const { from, to } = readDateRange(req);
+
+      const result = await purchaseService.getPurchases({ page, pageSize, search, type, from, to });
+      if (page === null) return res.status(200).json({ success: true, data: result });
+
+      return res.status(200).json({
+        success: true,
+        data: result.rows,
+        summary: result.summary,
+        pagination: toPaginationMeta(page, pageSize, result.totalItems),
+      });
     } catch (err) {
       next(err);
     }
@@ -234,15 +268,20 @@ class PurchaseController {
 
       const search = (req.body.search || req.query.search || "").trim();
 
-      const { rows, totalItems } = await purchaseService.getDEOAssignedWorkData({
+      const { from, to } = readDateRange(req);
+
+      const { rows, totalItems, summary } = await purchaseService.getDEOAssignedWorkData({
         page,
         pageSize,
         search,
+        from,
+        to,
       });
 
       return res.status(HTTP_STATUS.OK).json({
         status: "success",
         data: rows,
+        summary,
         pagination: {
           page,
           pageSize,
@@ -268,15 +307,20 @@ class PurchaseController {
 
       const search = (req.body.search || req.query.search || "").trim();
 
-      const { rows, totalItems } = await purchaseService.getDEOWorkHistoryData({
+      const { from, to } = readDateRange(req);
+
+      const { rows, totalItems, summary } = await purchaseService.getDEOWorkHistoryData({
         page,
         pageSize,
         search,
+        from,
+        to,
       });
 
       return res.status(HTTP_STATUS.OK).json({
         status: "success",
         data: rows,
+        summary,
         pagination: {
           page,
           pageSize,
@@ -302,15 +346,20 @@ class PurchaseController {
 
       const search = (req.body.search || req.query.search || "").trim();
 
-      const { rows, totalItems } = await purchaseService.getDEOQualityConfirmationData({
+      const { from, to } = readDateRange(req);
+
+      const { rows, totalItems, summary } = await purchaseService.getDEOQualityConfirmationData({
         page,
         pageSize,
         search,
+        from,
+        to,
       });
 
       return res.status(HTTP_STATUS.OK).json({
         status: "success",
         data: rows,
+        summary,
         pagination: {
           page,
           pageSize,
@@ -336,15 +385,20 @@ class PurchaseController {
 
       const search = (req.body.search || req.query.search || "").trim();
 
-      const { rows, totalItems } = await purchaseService.getDEOPendingQualityConfirmationData({
+      const { from, to } = readDateRange(req);
+
+      const { rows, totalItems, summary } = await purchaseService.getDEOPendingQualityConfirmationData({
         page,
         pageSize,
         search,
+        from,
+        to,
       });
 
       return res.status(HTTP_STATUS.OK).json({
         status: "success",
         data: rows,
+        summary,
         pagination: {
           page,
           pageSize,
@@ -500,11 +554,18 @@ class PurchaseController {
 
   getDEOReplacementOrders = async (req, res, next) => {
     try {
-      const data = await purchaseService.getDEOReplacementOrders();
+      const { page, pageSize } = readOptionalPaging(req);
+      const search = String(req.body?.search ?? req.query?.search ?? "").trim();
+      const { from, to } = readDateRange(req);
+
+      const result = await purchaseService.getDEOReplacementOrders({ page, pageSize, search, from, to });
+      if (page === null) return res.status(HTTP_STATUS.OK).json({ status: "success", data: result });
 
       return res.status(HTTP_STATUS.OK).json({
         status: "success",
-        data,
+        data: result.rows,
+        summary: result.summary,
+        pagination: toPaginationMeta(page, pageSize, result.totalItems),
       });
     } catch (err) {
       next(err);
@@ -513,11 +574,18 @@ class PurchaseController {
 
   getDEOReplacementOrderHistory = async (req, res, next) => {
     try {
-      const data = await purchaseService.getDEOReplacementOrderHistory();
+      const { page, pageSize } = readOptionalPaging(req);
+      const search = String(req.body?.search ?? req.query?.search ?? "").trim();
+      const { from, to } = readDateRange(req);
+
+      const result = await purchaseService.getDEOReplacementOrderHistory({ page, pageSize, search, from, to });
+      if (page === null) return res.status(HTTP_STATUS.OK).json({ status: "success", data: result });
 
       return res.status(HTTP_STATUS.OK).json({
         status: "success",
-        data,
+        data: result.rows,
+        summary: result.summary,
+        pagination: toPaginationMeta(page, pageSize, result.totalItems),
       });
     } catch (err) {
       next(err);
@@ -757,15 +825,20 @@ class PurchaseController {
       );
       const search = (req.body.search || req.query.search || "").trim();
 
-      const { rows, totalItems } = await purchaseService.getPendingReceivingData({
+      const { from, to } = readDateRange(req);
+
+      const { rows, totalItems, summary } = await purchaseService.getPendingReceivingData({
         page,
         pageSize,
         search,
+        from,
+        to,
       });
 
       return res.status(HTTP_STATUS.OK).json({
         status: "success",
         data: rows,
+        summary,
         pagination: {
           page,
           pageSize,
@@ -926,15 +999,20 @@ class PurchaseController {
         Math.min(100, parseInt(req.body.pageSize || req.query.pageSize, 10) || 10)
       );
       const search = (req.body.search || req.query.search || "").trim();
-      const { rows, totalItems } = await purchaseService.getReceivingHistoryData({
+      const { from, to } = readDateRange(req);
+
+      const { rows, totalItems, summary } = await purchaseService.getReceivingHistoryData({
         page,
         pageSize,
         search,
+        from,
+        to,
       });
 
       return res.status(HTTP_STATUS.OK).json({
         status: "success",
         data: rows,
+        summary,
         pagination: {
           page,
           pageSize,
