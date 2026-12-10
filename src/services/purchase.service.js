@@ -9,6 +9,9 @@ import {
 import uploadFileToS3 from "../utils/helpers/uploadSOToS3.js";
 import { BadRequestError, NotFoundError } from "../errors/customErrors.js";
 import { toPlannedDueAt, toReceivedAt } from "../utils/helpers/purchaseDates.js";
+import { cnDnSql } from "../utils/helpers/purchaseCnDn.js";
+import { createNotification } from "./notification.service.js";
+import { emitToUser } from "../utils/socket.js";
 import {
   REPLACEMENT_OVERDUE,
   REPLACEMENT_STATE,
@@ -35,10 +38,14 @@ const PO_DISPATCH_AGGREGATES = `LEFT JOIN LATERAL (
       AS dispatched_mt,
     COALESCE(SUM(m.material_received_qty_mt) FILTER (
       WHERE m.status IS DISTINCT FROM 'Replacement' AND m.material_received_actual_date IS NOT NULL
-    ), 0) AS received_mt
+    ), 0) AS received_mt,
+    COALESCE(SUM(m.dispatched_quantity) FILTER (WHERE m.status = 'Dispatched'), 0) AS in_transit_mt,
+    COALESCE(ARRAY_AGG(m.id ORDER BY m.id) FILTER (WHERE m.status = 'Dispatched'), '{}') AS in_transit_ids
   FROM public.material_received_information m
   WHERE m.purchase_id = p.id
 ) agg ON true`;
+
+const ORDER_COMPLETE = PURCHASE_ORDER_STAGES.complete_order_receive_stage;
 
 // ---------- Purchase Summary payment totals ----------
 // Same rules as computeReceiptMetrics in the frontend's PurchaseSummary.jsx: change both together.
@@ -79,6 +86,17 @@ const PAYMENT_BALANCE_ADJUSTMENTS = `(
   - COALESCE(mr.tds, 0)
   - ${PAYMENT_TOTAL_PAID}
 )`;
+
+// ---------- Purchase Summary: collected / uncollected ----------
+// Balance of a receipt; NULL until Tally sends the invoice amount
+const PAYMENT_BALANCE = `(${PAYMENT_TALLY_AMOUNT} + ${PAYMENT_BALANCE_ADJUSTMENTS})`;
+// Balance is known and nothing is left to pay (overpaid counts too)
+const BALANCE_CLEARED = `COALESCE(ROUND(${PAYMENT_BALANCE}, 2) <= 0, false)`;
+// Marked collected by hand (an automatic stamp has auto = true)
+const MANUALLY_COLLECTED = `(mr.collection_info IS NOT NULL AND mr.collection_info->>'auto' IS DISTINCT FROM 'true')`;
+// Collected = marked by hand, or the balance is cleared. Decided from the data, so a balance
+// that reaches 0 by any route (payment, TDS, CN/DN or invoice amount from Tally) counts
+const IS_COLLECTED = `(${MANUALLY_COLLECTED} OR ${BALANCE_CLEARED})`;
 
 // Planned receive date of a consignment: the date on the PO, else the row's planned date (IST)
 const RECEIVE_PLANNED_DATE = `COALESCE(p.material_receive_date, ${istDate("m.material_received_planned_date")})`;
@@ -923,9 +941,13 @@ class PurchaseService {
             WHERE m.purchase_id = p.id
           ),
           '[]'::json
-        ) AS material_received_entries
+        ) AS material_received_entries,
+        agg.received_mt,
+        agg.in_transit_mt,
+        agg.in_transit_ids
       FROM public.purchases p
       LEFT JOIN public.vendors_data vd ON p.vendor_id = vd.id
+      ${PO_DISPATCH_AGGREGATES}
       ${baseCondition}
       ${searchCondition}
       ${dateCondition}
@@ -1767,7 +1789,7 @@ class PurchaseService {
     }
   };
 
-  getQualityOkayMaterialReceipts = async ({ page = 1, pageSize = 10, search = "" }) => {
+  getQualityOkayMaterialReceipts = async ({ page = 1, pageSize = 10, search = "", collected = false }) => {
     try {
       const offset = (page - 1) * pageSize;
       const queryParams = [];
@@ -1793,15 +1815,27 @@ class PurchaseService {
         paramIndex++;
       }
 
+      // Both tab badges (search applies, tab does not)
       const countQuery = `
-      SELECT COUNT(*) AS total
+      SELECT
+        COUNT(*) FILTER (WHERE ${IS_COLLECTED}) AS collected,
+        COUNT(*) FILTER (WHERE NOT ${IS_COLLECTED}) AS uncollected
       FROM public.material_received_information mr
       LEFT JOIN public.purchases p ON mr.purchase_id = p.id
       LEFT JOIN public.vendors_data v ON p.vendor_id = v.id
       ${whereClause};
     `;
       const countResult = await pool.query(countQuery, queryParams);
-      const totalItems = parseInt(countResult.rows[0]?.total || 0, 10);
+      const tabCounts = {
+        collected: parseInt(countResult.rows[0]?.collected || 0, 10),
+        uncollected: parseInt(countResult.rows[0]?.uncollected || 0, 10),
+      };
+      const totalItems = collected ? tabCounts.collected : tabCounts.uncollected;
+
+      // The list and the cards cover the selected tab only
+      whereClause += `
+        AND ${collected ? "" : "NOT "}${IS_COLLECTED}
+      `;
 
       const dataQuery = `
       SELECT
@@ -1813,12 +1847,16 @@ class PurchaseService {
         COALESCE(mr.dn, 0) AS dn,
         COALESCE(mr.tds, 0) AS tds,
         COALESCE(mr.payment_history, '[]'::jsonb) AS payment_history,
-        NULLIF(mr.quality_information->>'status_updated_at', '')::timestamptz AS quality_status_updated_at
+        NULLIF(mr.quality_information->>'status_updated_at', '')::timestamptz AS quality_status_updated_at,
+        ROUND(${PAYMENT_BALANCE}, 2) AS balance,
+        ${IS_COLLECTED} AS is_collected,
+        (${IS_COLLECTED} AND NOT ${MANUALLY_COLLECTED}) AS collected_auto
       FROM public.material_received_information mr
       LEFT JOIN public.purchases p ON mr.purchase_id = p.id
       LEFT JOIN public.vendors_data v ON p.vendor_id = v.id
       ${whereClause}
       ORDER BY
+        ${collected ? "NULLIF(mr.collection_info->>'collected_at', '')::timestamptz DESC NULLS LAST," : ""}
         COALESCE(
           NULLIF(mr.quality_information->>'status_updated_at', '')::timestamptz,
           mr.created_at
@@ -1858,42 +1896,160 @@ class PurchaseService {
       );
 
       const { rows } = await pool.query(dataQuery, queryParams);
-      return { rows, totalItems, summary: toSummary(summaryResult.rows[0]) };
+      return { rows, totalItems, tabCounts, summary: toSummary(summaryResult.rows[0]) };
     } catch (err) {
       console.error("Error in fetching quality Okay material receipts:", err.message);
       throw err;
     }
   };
 
-  updateMaterialReceiptTds = async ({ id, tds }) => {
+  /**
+   * After a payment or TDS change: stamp an automatic collection when the balance reaches 0, and
+   * drop an automatic stamp when it no longer is. A manual collection is left as it is.
+   */
+  syncAutoCollection = async (client, id, user) => {
+    const stamp = {
+      auto: true,
+      collected_at: new Date().toISOString(),
+      collected_by: user?.id ?? null,
+      collected_by_name: user?.username ?? null,
+      balance_at_collection: 0,
+      remarks: null,
+    };
+    const { rows } = await client.query(
+      `UPDATE public.material_received_information mr
+       SET collection_info = CASE
+         WHEN ${BALANCE_CLEARED} THEN COALESCE(mr.collection_info, $2::jsonb)
+         WHEN mr.collection_info->>'auto' = 'true' THEN NULL
+         ELSE mr.collection_info
+       END
+       WHERE mr.id = $1
+       RETURNING mr.*, ROUND(${PAYMENT_BALANCE}, 2) AS balance, ${IS_COLLECTED} AS is_collected`,
+      [id, JSON.stringify(stamp)]
+    );
+    return rows[0] || null;
+  };
+
+  /** Runs one change to a receipt, then syncAutoCollection, in one transaction */
+  updateReceiptAndSyncCollection = async (id, user, sql, params) => {
+    const client = await pool.connect();
     try {
-      const query = `
-      UPDATE public.material_received_information
-      SET tds = $1
-      WHERE id = $2
-      RETURNING *;
-    `;
-      const { rows } = await pool.query(query, [tds, id]);
-      return rows[0] || null;
+      await client.query("BEGIN");
+      const { rowCount } = await client.query(sql, params);
+      if (rowCount === 0) {
+        await client.query("ROLLBACK");
+        return null;
+      }
+      const row = await this.syncAutoCollection(client, id, user);
+      await client.query("COMMIT");
+      return row;
+    } catch (err) {
+      await client.query("ROLLBACK");
+      throw err;
+    } finally {
+      client.release();
+    }
+  };
+
+  updateMaterialReceiptTds = async ({ id, tds, user }) => {
+    try {
+      return await this.updateReceiptAndSyncCollection(
+        id,
+        user,
+        `UPDATE public.material_received_information SET tds = $1 WHERE id = $2`,
+        [tds, id]
+      );
     } catch (err) {
       console.error("Error updating material receipt TDS:", err.message);
       throw err;
     }
   };
 
-  addMaterialReceiptPayment = async ({ id, paymentEntry }) => {
+  addMaterialReceiptPayment = async ({ id, paymentEntry, user }) => {
     try {
-      const query = `
-      UPDATE public.material_received_information
-      SET payment_history = COALESCE(payment_history, '[]'::jsonb) || $1::jsonb
-      WHERE id = $2
-      RETURNING *;
-    `;
-      const { rows } = await pool.query(query, [JSON.stringify([paymentEntry]), id]);
-      return rows[0] || null;
+      return await this.updateReceiptAndSyncCollection(
+        id,
+        user,
+        `UPDATE public.material_received_information
+         SET payment_history = COALESCE(payment_history, '[]'::jsonb) || $1::jsonb
+         WHERE id = $2`,
+        [JSON.stringify([paymentEntry]), id]
+      );
     } catch (err) {
       console.error("Error adding material receipt payment:", err.message);
       throw err;
+    }
+  };
+
+  /**
+   * Mark a quality-approved receipt collected (or undo a manual collection).
+   * Remarks are required while a balance is left; a receipt whose balance is 0 is collected
+   * automatically, so it cannot be undone.
+   */
+  setMaterialReceiptCollection = async ({ id, collected, remarks, user }) => {
+    const note = typeof remarks === "string" ? remarks.trim() : "";
+    const client = await pool.connect();
+    try {
+      await client.query("BEGIN");
+      const { rows } = await client.query(
+        `SELECT mr.id, mr.quality_information->>'status' AS quality_status,
+                ROUND(${PAYMENT_BALANCE}, 2) AS balance,
+                ${BALANCE_CLEARED} AS balance_cleared,
+                ${IS_COLLECTED} AS is_collected
+         FROM public.material_received_information mr
+         WHERE mr.id = $1
+         FOR UPDATE`,
+        [id]
+      );
+      const receipt = rows[0];
+      if (!receipt) throw new NotFoundError(`MR #${id} not found`);
+      if (receipt.quality_status !== "Okay") {
+        throw new BadRequestError(`MR #${id} has not passed quality, so it is not in Purchase Summary`);
+      }
+
+      let collectionInfo = null;
+      if (collected) {
+        if (receipt.is_collected) throw new BadRequestError(`MR #${id} is already collected`);
+        const balance = receipt.balance === null ? null : Number(receipt.balance);
+        if (!note) {
+          throw new BadRequestError(
+            balance === null
+              ? `Tally has not sent the invoice value for MR #${id} yet: remarks are required to mark it collected`
+              : `MR #${id} still has a balance of ₹${balance.toFixed(2)}: remarks are required to mark it collected`
+          );
+        }
+        collectionInfo = {
+          auto: false,
+          collected_at: new Date().toISOString(),
+          collected_by: user?.id ?? null,
+          collected_by_name: user?.username ?? null,
+          balance_at_collection: balance,
+          remarks: note,
+        };
+      } else {
+        if (!receipt.is_collected) throw new BadRequestError(`MR #${id} is not collected`);
+        if (receipt.balance_cleared) {
+          throw new BadRequestError(
+            `MR #${id} has a balance of ₹0, so it is collected automatically and cannot be moved back`
+          );
+        }
+      }
+
+      const updated = await client.query(
+        `UPDATE public.material_received_information
+         SET collection_info = $1::jsonb
+         WHERE id = $2
+         RETURNING id, collection_info`,
+        [collectionInfo ? JSON.stringify(collectionInfo) : null, id]
+      );
+      await client.query("COMMIT");
+      return updated.rows[0];
+    } catch (err) {
+      await client.query("ROLLBACK");
+      console.error("Error in setMaterialReceiptCollection service:", err.message);
+      throw err;
+    } finally {
+      client.release();
     }
   };
 
@@ -1953,6 +2109,9 @@ class PurchaseService {
         throw new Error(`Purchase order #${purchaseId} not found`);
       }
       const purchase = getRes.rows[0];
+      if (purchase.order_status === ORDER_COMPLETE) {
+        throw new BadRequestError(`PO #${purchaseId} is already marked complete`);
+      }
 
       // One receipt per vendor invoice number per financial year
       await assertInvoiceUniqueForVendorFY(client, { purchaseId, invoiceNo: invoice_number });
@@ -2262,6 +2421,14 @@ class PurchaseService {
         throw new Error(`Entry #${receivingId} does not belong to PO #${resolvedPurchaseId}`);
       }
 
+      const poStatusRes = await client.query(
+        `SELECT order_status FROM public.purchases WHERE id = $1 FOR UPDATE`,
+        [resolvedPurchaseId]
+      );
+      if (poStatusRes.rows[0]?.order_status === ORDER_COMPLETE) {
+        throw new BadRequestError(`PO #${resolvedPurchaseId} is already marked complete`);
+      }
+
       let existingDocs = existingRow.documents || {};
       if (typeof existingDocs === "string") {
         try {
@@ -2311,18 +2478,17 @@ class PurchaseService {
         receivingId,
       ]);
 
-      let orderStatus = PURCHASE_ORDER_STAGES.partial_order_receive_stage;
-      if (finalStatus === "Complete") {
-        orderStatus = PURCHASE_ORDER_STAGES.complete_order_receive_stage;
-      }
-
+      // A receipt never closes the PO: only markPurchaseOrderComplete does
       const updatePOQuery = `
       UPDATE public.purchases
       SET order_status = $1, updated_at = CURRENT_TIMESTAMP
       WHERE id = $2
       RETURNING *
     `;
-      const updatePORes = await client.query(updatePOQuery, [orderStatus, resolvedPurchaseId]);
+      const updatePORes = await client.query(updatePOQuery, [
+        PURCHASE_ORDER_STAGES.partial_order_receive_stage,
+        resolvedPurchaseId,
+      ]);
       const updatedPurchase = updatePORes.rows[0];
 
       const entriesQuery = `
@@ -2354,10 +2520,82 @@ class PurchaseService {
       updatedPurchase.material_received_entries = entriesRes.rows;
 
       await client.query("COMMIT");
+      // Received quantity differs from dispatched: Accounts must raise a CN/DN (never throws)
+      this.notifyPurchaseCnDnIfRequired(receivingId);
       return updatedPurchase;
     } catch (err) {
       await client.query("ROLLBACK");
       console.error("Error in addMaterialReceiveEntry service:", err.message);
+      throw err;
+    } finally {
+      client.release();
+    }
+  };
+
+  /**
+   * Close a PO by hand: it leaves Assigned Work and moves to Work History.
+   * Refused while a dispatch is still in transit; remarks are required when closing short.
+   */
+  markPurchaseOrderComplete = async ({ purchaseId, remarks, user }) => {
+    const note = typeof remarks === "string" ? remarks.trim() : "";
+    const client = await pool.connect();
+    try {
+      await client.query("BEGIN");
+      const { rows } = await client.query(
+        `SELECT p.id, p.quantity, p.order_status,
+                p.accounts_info ? 'po_completed_at' AS po_created,
+                agg.received_mt, agg.in_transit_mt, agg.in_transit_ids
+         FROM public.purchases p
+         ${PO_DISPATCH_AGGREGATES}
+         WHERE p.id = $1
+         FOR UPDATE OF p`,
+        [purchaseId]
+      );
+      const po = rows[0];
+      if (!po) throw new NotFoundError(`PO #${purchaseId} not found`);
+      if (!po.po_created) throw new BadRequestError(`PO #${purchaseId} is not created in Tally yet`);
+      if (po.order_status === ORDER_COMPLETE) {
+        throw new BadRequestError(`PO #${purchaseId} is already marked complete`);
+      }
+      if (po.in_transit_ids.length > 0) {
+        const ids = po.in_transit_ids.map((id) => `MR #${id}`).join(", ");
+        throw new BadRequestError(
+          `Receive the dispatches still in transit before closing PO #${purchaseId}: ${ids}`
+        );
+      }
+
+      const orderedMt = Number(po.quantity) || 0;
+      const receivedMt = Number(po.received_mt) || 0;
+      const shortMt = Math.max(0, Math.round((orderedMt - receivedMt) * 1000) / 1000);
+      if (shortMt > 0 && !note) {
+        throw new BadRequestError(
+          `PO #${purchaseId} is ${shortMt} MT short of the ordered quantity: remarks are required to close it`
+        );
+      }
+
+      const orderCompletion = {
+        completed_at: new Date().toISOString(),
+        completed_by: user?.id ?? null,
+        completed_by_name: user?.username ?? null,
+        remarks: note || null,
+        ordered_mt: orderedMt,
+        received_mt: receivedMt,
+        short_mt: shortMt,
+      };
+      const updated = await client.query(
+        `UPDATE public.purchases
+         SET order_status = $1,
+             accounts_info = jsonb_set(COALESCE(accounts_info, '{}'::jsonb), '{order_completion}', $2::jsonb),
+             updated_at = CURRENT_TIMESTAMP
+         WHERE id = $3
+         RETURNING id, order_status, accounts_info->'order_completion' AS order_completion`,
+        [ORDER_COMPLETE, JSON.stringify(orderCompletion), purchaseId]
+      );
+      await client.query("COMMIT");
+      return updated.rows[0];
+    } catch (err) {
+      await client.query("ROLLBACK");
+      console.error("Error in markPurchaseOrderComplete service:", err.message);
       throw err;
     } finally {
       client.release();
@@ -2623,6 +2861,9 @@ class PurchaseService {
       await client.query("COMMIT");
 
       const updated = updatedRows[0];
+      if (section === "inhouse_replacement_info") {
+        this.notifyPurchaseCnDnIfRequired(updated.id);
+      }
       return { ...updated, receiving_id: updated.id };
     } catch (err) {
       await client.query("ROLLBACK");
@@ -2632,6 +2873,162 @@ class PurchaseService {
       client.release();
     }
   };
+
+  // ---------- Purchase CN/DN (Accounts: SoGenerationExecutiveDashboard) ----------
+  // Rules in utils/helpers/purchaseCnDn.js: more received than dispatched -> Credit Note,
+  // less -> Debit Note, due by the end of the month of receipt; done when Tally sends the note.
+
+  /** Tells every Accounts "Sale Order Executive" that a receipt needs a CN/DN. Never throws. */
+  notifyPurchaseCnDnIfRequired = async (receivingId) => {
+    try {
+      const c = cnDnSql("m");
+      const { rows } = await pool.query(
+        `SELECT m.id, m.purchase_id, vd.vendor_name,
+           ${c.dispatchedMt} AS dispatched_mt, ${c.receivedMt} AS received_mt,
+           ${c.differenceMt} AS difference_mt, ${c.expectedType} AS expected_type,
+           ${c.dueDate}::text AS due_date
+         FROM public.material_received_information m
+         LEFT JOIN public.purchases p ON p.id = m.purchase_id
+         LEFT JOIN public.vendors_data vd ON vd.id = p.vendor_id
+         WHERE m.id = $1 AND ${c.isPending}`,
+        [receivingId]
+      );
+      const row = rows[0];
+      if (!row) return;
+
+      const { rows: users } = await pool.query(
+        `SELECT id FROM public.users WHERE role = 'Sale Order Executive' AND department = 'Accounts'`
+      );
+      if (users.length === 0) {
+        console.log(`Purchase CN/DN for MR #${row.id}: no Accounts Sale Order Executive to notify`);
+        return;
+      }
+
+      const mt = (n) => Number(n).toFixed(2);
+      const difference = Number(row.difference_mt);
+      const dueLabel = new Date(`${row.due_date}T00:00:00Z`).toLocaleDateString("en-GB", {
+        day: "2-digit",
+        month: "short",
+        year: "numeric",
+        timeZone: "UTC",
+      });
+      const message =
+        `Create ${row.expected_type === "CN" ? "Credit" : "Debit"} Note for MR #${row.id} ` +
+        `(PO #${row.purchase_id}${row.vendor_name ? `, ${row.vendor_name}` : ""}): ` +
+        `dispatched ${mt(row.dispatched_mt)} MT, received ${mt(row.received_mt)} MT ` +
+        `(${difference > 0 ? "+" : ""}${mt(difference)} MT). Due by ${dueLabel}.`;
+
+      await Promise.all(
+        users.map(async ({ id }) => {
+          const notif = await createNotification(id, message, "purchase_cn_dn_required");
+          emitToUser(id, "new_notification", notif);
+        })
+      );
+    } catch (error) {
+      console.log("error while sending purchase CN/DN notification: ", error);
+    }
+  };
+
+  /**
+   * Purchase CN/DN lists. Pending: a note is due and Tally has not sent it (date range on the
+   * receipt date). History: Tally has sent a note (date range on the note's date).
+   */
+  listPurchaseCnDn = async ({ history, page = 1, pageSize = 10, search = "", from = null, to = null }) => {
+    const c = cnDnSql("m");
+    const values = [];
+    let searchCondition = "";
+    if (search && search.trim() !== "") {
+      values.push(`%${search.trim()}%`);
+      searchCondition = `
+        AND (
+          m.id::text ILIKE $1
+          OR m.purchase_id::text ILIKE $1
+          OR vd.vendor_name ILIKE $1
+          OR p.material ILIKE $1
+          OR m.invoice_no::text ILIKE $1
+          OR ${c.noteDetails}->>'credit_debit_note_number' ILIKE $1
+        )`;
+    }
+    const dateCondition = dateRangeCondition(
+      history ? c.issuedAt : "m.material_received_actual_date",
+      { from, to },
+      values
+    );
+
+    const fromSql = `
+      FROM public.material_received_information m
+      LEFT JOIN public.purchases p ON p.id = m.purchase_id
+      LEFT JOIN public.vendors_data vd ON vd.id = p.vendor_id
+      WHERE ${history ? `${c.isIssued} AND ${c.expectedType} IS NOT NULL` : c.isPending}
+        ${searchCondition}
+        ${dateCondition}`;
+
+    // Days the note came after the month-end due date (0 when on time)
+    const lateDays = `GREATEST(0, ${istDate(c.issuedAt)} - ${c.dueDate})`;
+    const summarySql = history
+      ? `SELECT COUNT(*) AS total,
+           COUNT(*) FILTER (WHERE ${c.noteType} = 'CN') AS credit_notes,
+           COUNT(*) FILTER (WHERE ${c.noteType} = 'DN') AS debit_notes,
+           COUNT(*) FILTER (WHERE ${lateDays} > 0) AS late,
+           COUNT(*) FILTER (WHERE ${c.expectedType} IS NOT NULL AND ${c.expectedType} <> ${c.noteType}) AS mismatched
+         ${fromSql}`
+      : `SELECT COUNT(*) AS total,
+           COUNT(*) FILTER (WHERE ${c.expectedType} = 'CN') AS cn_due,
+           COUNT(*) FILTER (WHERE ${c.expectedType} = 'DN') AS dn_due,
+           COUNT(*) FILTER (WHERE ${c.isOverdue}) AS overdue,
+           COALESCE(SUM(ABS(${c.differenceMt})), 0) AS difference_mt
+         ${fromSql}`;
+
+    const offset = (page - 1) * pageSize;
+    const listSql = `
+      SELECT
+        m.id,
+        m.id AS receiving_id,
+        m.purchase_id,
+        m.status,
+        m.invoice_no,
+        m.material_received_actual_date AS received_at,
+        vd.vendor_name,
+        p.vendor_id,
+        p.material,
+        p.purity,
+        p.purchase_type,
+        p.rate,
+        ${c.dispatchedMt} AS dispatched_mt,
+        ${c.receivedMt} AS received_mt,
+        ${c.differenceMt} AS difference_mt,
+        ${c.expectedType} AS expected_type,
+        ${c.dueDate}::text AS due_date,
+        ${c.isOverdue} AS is_overdue,
+        ${c.noteType} AS note_type,
+        ${c.noteDetails} AS note_details,
+        ${c.noteUrl} AS note_url,
+        ${c.issuedAt} AS issued_at,
+        ${history ? lateDays : "NULL::int"} AS late_days
+      ${fromSql}
+      ORDER BY ${
+        history
+          ? `${c.issuedAt} DESC NULLS LAST, m.id DESC`
+          : `${c.dueDate} ASC, m.material_received_actual_date ASC, m.id ASC`
+      }
+      LIMIT $${values.length + 1} OFFSET $${values.length + 2}`;
+
+    const [summaryRes, listRes] = await Promise.all([
+      pool.query(summarySql, values),
+      pool.query(listSql, [...values, pageSize, offset]),
+    ]);
+    const summary = toSummary(summaryRes.rows[0]);
+    return {
+      data: listRes.rows,
+      summary,
+      totalItems: summary.total,
+      totalPages: Math.ceil(summary.total / pageSize),
+    };
+  };
+
+  getPurchaseCnDnPending = (options = {}) => this.listPurchaseCnDn({ ...options, history: false });
+
+  getPurchaseCnDnHistory = (options = {}) => this.listPurchaseCnDn({ ...options, history: true });
 }
 
 export default new PurchaseService();

@@ -99,6 +99,13 @@ router.post(
   purchaseController.addMaterialReceiptPayment
 );
 
+// Purchase Summary: mark a receipt collected, or undo a manual collection
+router.post(
+  "/material-receipts/:id/collection",
+  authMiddleware,
+  purchaseController.setMaterialReceiptCollection
+);
+
 router.post(
   "/material-receipts/:id/remarks",
   authMiddleware,
@@ -132,6 +139,9 @@ router.post(
   ]),
   purchaseController.addMaterialReceiveEntry
 );
+
+// Close a PO by hand (a receipt never closes it): it moves from Assigned Work to Work History
+router.post("/mark-po-complete", authMiddleware, purchaseController.markPurchaseOrderComplete);
 
 // 4. NEW: Step 2 list - Fetch Material Receiving History
 router.post(
@@ -168,5 +178,11 @@ router.get("/admin/tally-receipts", ...adminOnly, purchaseAdminController.getTal
 router.get("/admin/vendor-performance", ...adminOnly, purchaseAdminController.getVendorPerformance);
 router.get("/admin/tat-inputs", ...adminOnly, purchaseAdminController.getTatInputs);
 router.get("/admin/documents", ...adminOnly, purchaseAdminController.getDocuments);
+
+// Purchase CN/DN (Accounts dashboard): receipts whose received quantity differs from dispatched,
+// and the documents popup opened from those tabs
+router.get("/cn-dn-pending", authMiddleware, purchaseController.getPurchaseCnDnPending);
+router.get("/cn-dn-history", authMiddleware, purchaseController.getPurchaseCnDnHistory);
+router.get("/documents", authMiddleware, purchaseAdminController.getDocuments);
 
 export default router;
