@@ -36,6 +36,16 @@ class PurchaseAdminController {
     }
   };
 
+  // Uploaded documents of a PO (?purchase_id=) or one receipt (?receipt_id=)
+  getDocuments = async (req, res, next) => {
+    try {
+      const data = await purchaseAdminService.getDocuments(req.query || {});
+      return res.status(200).json({ status: "success", data });
+    } catch (error) {
+      next(error);
+    }
+  };
+
   // Wraps a paged list service method in the standard response shape
   list = (method) => async (req, res, next) => {
     try {
