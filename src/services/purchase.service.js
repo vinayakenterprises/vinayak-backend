@@ -87,6 +87,17 @@ const PAYMENT_BALANCE_ADJUSTMENTS = `(
   - ${PAYMENT_TOTAL_PAID}
 )`;
 
+// ---------- Purchase Summary: collected / uncollected ----------
+// Balance of a receipt; NULL until Tally sends the invoice amount
+const PAYMENT_BALANCE = `(${PAYMENT_TALLY_AMOUNT} + ${PAYMENT_BALANCE_ADJUSTMENTS})`;
+// Balance is known and nothing is left to pay (overpaid counts too)
+const BALANCE_CLEARED = `COALESCE(ROUND(${PAYMENT_BALANCE}, 2) <= 0, false)`;
+// Marked collected by hand (an automatic stamp has auto = true)
+const MANUALLY_COLLECTED = `(mr.collection_info IS NOT NULL AND mr.collection_info->>'auto' IS DISTINCT FROM 'true')`;
+// Collected = marked by hand, or the balance is cleared. Decided from the data, so a balance
+// that reaches 0 by any route (payment, TDS, CN/DN or invoice amount from Tally) counts
+const IS_COLLECTED = `(${MANUALLY_COLLECTED} OR ${BALANCE_CLEARED})`;
+
 // Planned receive date of a consignment: the date on the PO, else the row's planned date (IST)
 const RECEIVE_PLANNED_DATE = `COALESCE(p.material_receive_date, ${istDate("m.material_received_planned_date")})`;
 
@@ -1778,7 +1789,7 @@ class PurchaseService {
     }
   };
 
-  getQualityOkayMaterialReceipts = async ({ page = 1, pageSize = 10, search = "" }) => {
+  getQualityOkayMaterialReceipts = async ({ page = 1, pageSize = 10, search = "", collected = false }) => {
     try {
       const offset = (page - 1) * pageSize;
       const queryParams = [];
@@ -1804,15 +1815,27 @@ class PurchaseService {
         paramIndex++;
       }
 
+      // Both tab badges (search applies, tab does not)
       const countQuery = `
-      SELECT COUNT(*) AS total
+      SELECT
+        COUNT(*) FILTER (WHERE ${IS_COLLECTED}) AS collected,
+        COUNT(*) FILTER (WHERE NOT ${IS_COLLECTED}) AS uncollected
       FROM public.material_received_information mr
       LEFT JOIN public.purchases p ON mr.purchase_id = p.id
       LEFT JOIN public.vendors_data v ON p.vendor_id = v.id
       ${whereClause};
     `;
       const countResult = await pool.query(countQuery, queryParams);
-      const totalItems = parseInt(countResult.rows[0]?.total || 0, 10);
+      const tabCounts = {
+        collected: parseInt(countResult.rows[0]?.collected || 0, 10),
+        uncollected: parseInt(countResult.rows[0]?.uncollected || 0, 10),
+      };
+      const totalItems = collected ? tabCounts.collected : tabCounts.uncollected;
+
+      // The list and the cards cover the selected tab only
+      whereClause += `
+        AND ${collected ? "" : "NOT "}${IS_COLLECTED}
+      `;
 
       const dataQuery = `
       SELECT
@@ -1824,12 +1847,16 @@ class PurchaseService {
         COALESCE(mr.dn, 0) AS dn,
         COALESCE(mr.tds, 0) AS tds,
         COALESCE(mr.payment_history, '[]'::jsonb) AS payment_history,
-        NULLIF(mr.quality_information->>'status_updated_at', '')::timestamptz AS quality_status_updated_at
+        NULLIF(mr.quality_information->>'status_updated_at', '')::timestamptz AS quality_status_updated_at,
+        ROUND(${PAYMENT_BALANCE}, 2) AS balance,
+        ${IS_COLLECTED} AS is_collected,
+        (${IS_COLLECTED} AND NOT ${MANUALLY_COLLECTED}) AS collected_auto
       FROM public.material_received_information mr
       LEFT JOIN public.purchases p ON mr.purchase_id = p.id
       LEFT JOIN public.vendors_data v ON p.vendor_id = v.id
       ${whereClause}
       ORDER BY
+        ${collected ? "NULLIF(mr.collection_info->>'collected_at', '')::timestamptz DESC NULLS LAST," : ""}
         COALESCE(
           NULLIF(mr.quality_information->>'status_updated_at', '')::timestamptz,
           mr.created_at
@@ -1869,42 +1896,160 @@ class PurchaseService {
       );
 
       const { rows } = await pool.query(dataQuery, queryParams);
-      return { rows, totalItems, summary: toSummary(summaryResult.rows[0]) };
+      return { rows, totalItems, tabCounts, summary: toSummary(summaryResult.rows[0]) };
     } catch (err) {
       console.error("Error in fetching quality Okay material receipts:", err.message);
       throw err;
     }
   };
 
-  updateMaterialReceiptTds = async ({ id, tds }) => {
+  /**
+   * After a payment or TDS change: stamp an automatic collection when the balance reaches 0, and
+   * drop an automatic stamp when it no longer is. A manual collection is left as it is.
+   */
+  syncAutoCollection = async (client, id, user) => {
+    const stamp = {
+      auto: true,
+      collected_at: new Date().toISOString(),
+      collected_by: user?.id ?? null,
+      collected_by_name: user?.username ?? null,
+      balance_at_collection: 0,
+      remarks: null,
+    };
+    const { rows } = await client.query(
+      `UPDATE public.material_received_information mr
+       SET collection_info = CASE
+         WHEN ${BALANCE_CLEARED} THEN COALESCE(mr.collection_info, $2::jsonb)
+         WHEN mr.collection_info->>'auto' = 'true' THEN NULL
+         ELSE mr.collection_info
+       END
+       WHERE mr.id = $1
+       RETURNING mr.*, ROUND(${PAYMENT_BALANCE}, 2) AS balance, ${IS_COLLECTED} AS is_collected`,
+      [id, JSON.stringify(stamp)]
+    );
+    return rows[0] || null;
+  };
+
+  /** Runs one change to a receipt, then syncAutoCollection, in one transaction */
+  updateReceiptAndSyncCollection = async (id, user, sql, params) => {
+    const client = await pool.connect();
     try {
-      const query = `
-      UPDATE public.material_received_information
-      SET tds = $1
-      WHERE id = $2
-      RETURNING *;
-    `;
-      const { rows } = await pool.query(query, [tds, id]);
-      return rows[0] || null;
+      await client.query("BEGIN");
+      const { rowCount } = await client.query(sql, params);
+      if (rowCount === 0) {
+        await client.query("ROLLBACK");
+        return null;
+      }
+      const row = await this.syncAutoCollection(client, id, user);
+      await client.query("COMMIT");
+      return row;
+    } catch (err) {
+      await client.query("ROLLBACK");
+      throw err;
+    } finally {
+      client.release();
+    }
+  };
+
+  updateMaterialReceiptTds = async ({ id, tds, user }) => {
+    try {
+      return await this.updateReceiptAndSyncCollection(
+        id,
+        user,
+        `UPDATE public.material_received_information SET tds = $1 WHERE id = $2`,
+        [tds, id]
+      );
     } catch (err) {
       console.error("Error updating material receipt TDS:", err.message);
       throw err;
     }
   };
 
-  addMaterialReceiptPayment = async ({ id, paymentEntry }) => {
+  addMaterialReceiptPayment = async ({ id, paymentEntry, user }) => {
     try {
-      const query = `
-      UPDATE public.material_received_information
-      SET payment_history = COALESCE(payment_history, '[]'::jsonb) || $1::jsonb
-      WHERE id = $2
-      RETURNING *;
-    `;
-      const { rows } = await pool.query(query, [JSON.stringify([paymentEntry]), id]);
-      return rows[0] || null;
+      return await this.updateReceiptAndSyncCollection(
+        id,
+        user,
+        `UPDATE public.material_received_information
+         SET payment_history = COALESCE(payment_history, '[]'::jsonb) || $1::jsonb
+         WHERE id = $2`,
+        [JSON.stringify([paymentEntry]), id]
+      );
     } catch (err) {
       console.error("Error adding material receipt payment:", err.message);
       throw err;
+    }
+  };
+
+  /**
+   * Mark a quality-approved receipt collected (or undo a manual collection).
+   * Remarks are required while a balance is left; a receipt whose balance is 0 is collected
+   * automatically, so it cannot be undone.
+   */
+  setMaterialReceiptCollection = async ({ id, collected, remarks, user }) => {
+    const note = typeof remarks === "string" ? remarks.trim() : "";
+    const client = await pool.connect();
+    try {
+      await client.query("BEGIN");
+      const { rows } = await client.query(
+        `SELECT mr.id, mr.quality_information->>'status' AS quality_status,
+                ROUND(${PAYMENT_BALANCE}, 2) AS balance,
+                ${BALANCE_CLEARED} AS balance_cleared,
+                ${IS_COLLECTED} AS is_collected
+         FROM public.material_received_information mr
+         WHERE mr.id = $1
+         FOR UPDATE`,
+        [id]
+      );
+      const receipt = rows[0];
+      if (!receipt) throw new NotFoundError(`MR #${id} not found`);
+      if (receipt.quality_status !== "Okay") {
+        throw new BadRequestError(`MR #${id} has not passed quality, so it is not in Purchase Summary`);
+      }
+
+      let collectionInfo = null;
+      if (collected) {
+        if (receipt.is_collected) throw new BadRequestError(`MR #${id} is already collected`);
+        const balance = receipt.balance === null ? null : Number(receipt.balance);
+        if (!note) {
+          throw new BadRequestError(
+            balance === null
+              ? `Tally has not sent the invoice value for MR #${id} yet: remarks are required to mark it collected`
+              : `MR #${id} still has a balance of ₹${balance.toFixed(2)}: remarks are required to mark it collected`
+          );
+        }
+        collectionInfo = {
+          auto: false,
+          collected_at: new Date().toISOString(),
+          collected_by: user?.id ?? null,
+          collected_by_name: user?.username ?? null,
+          balance_at_collection: balance,
+          remarks: note,
+        };
+      } else {
+        if (!receipt.is_collected) throw new BadRequestError(`MR #${id} is not collected`);
+        if (receipt.balance_cleared) {
+          throw new BadRequestError(
+            `MR #${id} has a balance of ₹0, so it is collected automatically and cannot be moved back`
+          );
+        }
+      }
+
+      const updated = await client.query(
+        `UPDATE public.material_received_information
+         SET collection_info = $1::jsonb
+         WHERE id = $2
+         RETURNING id, collection_info`,
+        [collectionInfo ? JSON.stringify(collectionInfo) : null, id]
+      );
+      await client.query("COMMIT");
+      return updated.rows[0];
+    } catch (err) {
+      await client.query("ROLLBACK");
+      console.error("Error in setMaterialReceiptCollection service:", err.message);
+      throw err;
+    } finally {
+      client.release();
     }
   };
 

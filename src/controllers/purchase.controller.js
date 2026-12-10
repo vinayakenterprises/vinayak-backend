@@ -634,17 +634,23 @@ class PurchaseController {
         Math.max(1, parseInt(req.body.pageSize || req.query.pageSize, 10) || 10)
       );
       const search = (req.body.search || req.query.search || "").trim();
+      // Tab: collected receipts, else uncollected (default)
+      const collectedFlag = req.body.collected ?? req.query.collected;
+      const collected = collectedFlag === true || collectedFlag === "true";
 
-      const { rows, totalItems, summary } = await purchaseService.getQualityOkayMaterialReceipts({
-        page,
-        pageSize,
-        search,
-      });
+      const { rows, totalItems, tabCounts, summary } =
+        await purchaseService.getQualityOkayMaterialReceipts({
+          page,
+          pageSize,
+          search,
+          collected,
+        });
 
       return res.status(HTTP_STATUS.OK).json({
         status: "success",
         data: rows,
         summary,
+        tab_counts: tabCounts,
         pagination: {
           totalItems,
           totalPages: Math.ceil(totalItems / pageSize) || 1,
@@ -679,6 +685,7 @@ class PurchaseController {
       const updated = await purchaseService.updateMaterialReceiptTds({
         id,
         tds: Number(tds.toFixed(2)),
+        user: req.user,
       });
 
       if (!updated) {
@@ -725,6 +732,7 @@ class PurchaseController {
       const updated = await purchaseService.addMaterialReceiptPayment({
         id,
         paymentEntry,
+        user: req.user,
       });
 
       if (!updated) {
@@ -737,6 +745,38 @@ class PurchaseController {
       return res.status(HTTP_STATUS.OK).json({
         status: "success",
         data: updated,
+      });
+    } catch (err) {
+      next(err);
+    }
+  };
+
+  setMaterialReceiptCollection = async (req, res, next) => {
+    try {
+      const id = parseInt(req.params.id, 10);
+      if (!Number.isSafeInteger(id) || id <= 0) {
+        return res.status(HTTP_STATUS.BAD_REQUEST).json({
+          status: "error",
+          message: "Valid material receipt ID is required.",
+        });
+      }
+      const { collected } = req.body;
+      if (typeof collected !== "boolean") {
+        return res.status(HTTP_STATUS.BAD_REQUEST).json({
+          status: "error",
+          message: "collected must be true or false.",
+        });
+      }
+      const data = await purchaseService.setMaterialReceiptCollection({
+        id,
+        collected,
+        remarks: req.body.remarks,
+        user: req.user,
+      });
+      return res.status(HTTP_STATUS.OK).json({
+        status: "success",
+        message: collected ? `MR #${id} marked collected` : `MR #${id} moved back to Uncollected`,
+        data,
       });
     } catch (err) {
       next(err);
