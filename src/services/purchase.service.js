@@ -9,6 +9,9 @@ import {
 import uploadFileToS3 from "../utils/helpers/uploadSOToS3.js";
 import { BadRequestError, NotFoundError } from "../errors/customErrors.js";
 import { toPlannedDueAt, toReceivedAt } from "../utils/helpers/purchaseDates.js";
+import { cnDnSql } from "../utils/helpers/purchaseCnDn.js";
+import { createNotification } from "./notification.service.js";
+import { emitToUser } from "../utils/socket.js";
 import {
   REPLACEMENT_OVERDUE,
   REPLACEMENT_STATE,
@@ -2354,6 +2357,8 @@ class PurchaseService {
       updatedPurchase.material_received_entries = entriesRes.rows;
 
       await client.query("COMMIT");
+      // Received quantity differs from dispatched: Accounts must raise a CN/DN (never throws)
+      this.notifyPurchaseCnDnIfRequired(receivingId);
       return updatedPurchase;
     } catch (err) {
       await client.query("ROLLBACK");
@@ -2623,6 +2628,9 @@ class PurchaseService {
       await client.query("COMMIT");
 
       const updated = updatedRows[0];
+      if (section === "inhouse_replacement_info") {
+        this.notifyPurchaseCnDnIfRequired(updated.id);
+      }
       return { ...updated, receiving_id: updated.id };
     } catch (err) {
       await client.query("ROLLBACK");
@@ -2632,6 +2640,162 @@ class PurchaseService {
       client.release();
     }
   };
+
+  // ---------- Purchase CN/DN (Accounts: SoGenerationExecutiveDashboard) ----------
+  // Rules in utils/helpers/purchaseCnDn.js: more received than dispatched -> Credit Note,
+  // less -> Debit Note, due by the end of the month of receipt; done when Tally sends the note.
+
+  /** Tells every Accounts "Sale Order Executive" that a receipt needs a CN/DN. Never throws. */
+  notifyPurchaseCnDnIfRequired = async (receivingId) => {
+    try {
+      const c = cnDnSql("m");
+      const { rows } = await pool.query(
+        `SELECT m.id, m.purchase_id, vd.vendor_name,
+           ${c.dispatchedMt} AS dispatched_mt, ${c.receivedMt} AS received_mt,
+           ${c.differenceMt} AS difference_mt, ${c.expectedType} AS expected_type,
+           ${c.dueDate}::text AS due_date
+         FROM public.material_received_information m
+         LEFT JOIN public.purchases p ON p.id = m.purchase_id
+         LEFT JOIN public.vendors_data vd ON vd.id = p.vendor_id
+         WHERE m.id = $1 AND ${c.isPending}`,
+        [receivingId]
+      );
+      const row = rows[0];
+      if (!row) return;
+
+      const { rows: users } = await pool.query(
+        `SELECT id FROM public.users WHERE role = 'Sale Order Executive' AND department = 'Accounts'`
+      );
+      if (users.length === 0) {
+        console.log(`Purchase CN/DN for MR #${row.id}: no Accounts Sale Order Executive to notify`);
+        return;
+      }
+
+      const mt = (n) => Number(n).toFixed(2);
+      const difference = Number(row.difference_mt);
+      const dueLabel = new Date(`${row.due_date}T00:00:00Z`).toLocaleDateString("en-GB", {
+        day: "2-digit",
+        month: "short",
+        year: "numeric",
+        timeZone: "UTC",
+      });
+      const message =
+        `Create ${row.expected_type === "CN" ? "Credit" : "Debit"} Note for MR #${row.id} ` +
+        `(PO #${row.purchase_id}${row.vendor_name ? `, ${row.vendor_name}` : ""}): ` +
+        `dispatched ${mt(row.dispatched_mt)} MT, received ${mt(row.received_mt)} MT ` +
+        `(${difference > 0 ? "+" : ""}${mt(difference)} MT). Due by ${dueLabel}.`;
+
+      await Promise.all(
+        users.map(async ({ id }) => {
+          const notif = await createNotification(id, message, "purchase_cn_dn_required");
+          emitToUser(id, "new_notification", notif);
+        })
+      );
+    } catch (error) {
+      console.log("error while sending purchase CN/DN notification: ", error);
+    }
+  };
+
+  /**
+   * Purchase CN/DN lists. Pending: a note is due and Tally has not sent it (date range on the
+   * receipt date). History: Tally has sent a note (date range on the note's date).
+   */
+  listPurchaseCnDn = async ({ history, page = 1, pageSize = 10, search = "", from = null, to = null }) => {
+    const c = cnDnSql("m");
+    const values = [];
+    let searchCondition = "";
+    if (search && search.trim() !== "") {
+      values.push(`%${search.trim()}%`);
+      searchCondition = `
+        AND (
+          m.id::text ILIKE $1
+          OR m.purchase_id::text ILIKE $1
+          OR vd.vendor_name ILIKE $1
+          OR p.material ILIKE $1
+          OR m.invoice_no::text ILIKE $1
+          OR ${c.noteDetails}->>'credit_debit_note_number' ILIKE $1
+        )`;
+    }
+    const dateCondition = dateRangeCondition(
+      history ? c.issuedAt : "m.material_received_actual_date",
+      { from, to },
+      values
+    );
+
+    const fromSql = `
+      FROM public.material_received_information m
+      LEFT JOIN public.purchases p ON p.id = m.purchase_id
+      LEFT JOIN public.vendors_data vd ON vd.id = p.vendor_id
+      WHERE ${history ? `${c.isIssued} AND ${c.expectedType} IS NOT NULL` : c.isPending}
+        ${searchCondition}
+        ${dateCondition}`;
+
+    // Days the note came after the month-end due date (0 when on time)
+    const lateDays = `GREATEST(0, ${istDate(c.issuedAt)} - ${c.dueDate})`;
+    const summarySql = history
+      ? `SELECT COUNT(*) AS total,
+           COUNT(*) FILTER (WHERE ${c.noteType} = 'CN') AS credit_notes,
+           COUNT(*) FILTER (WHERE ${c.noteType} = 'DN') AS debit_notes,
+           COUNT(*) FILTER (WHERE ${lateDays} > 0) AS late,
+           COUNT(*) FILTER (WHERE ${c.expectedType} IS NOT NULL AND ${c.expectedType} <> ${c.noteType}) AS mismatched
+         ${fromSql}`
+      : `SELECT COUNT(*) AS total,
+           COUNT(*) FILTER (WHERE ${c.expectedType} = 'CN') AS cn_due,
+           COUNT(*) FILTER (WHERE ${c.expectedType} = 'DN') AS dn_due,
+           COUNT(*) FILTER (WHERE ${c.isOverdue}) AS overdue,
+           COALESCE(SUM(ABS(${c.differenceMt})), 0) AS difference_mt
+         ${fromSql}`;
+
+    const offset = (page - 1) * pageSize;
+    const listSql = `
+      SELECT
+        m.id,
+        m.id AS receiving_id,
+        m.purchase_id,
+        m.status,
+        m.invoice_no,
+        m.material_received_actual_date AS received_at,
+        vd.vendor_name,
+        p.vendor_id,
+        p.material,
+        p.purity,
+        p.purchase_type,
+        p.rate,
+        ${c.dispatchedMt} AS dispatched_mt,
+        ${c.receivedMt} AS received_mt,
+        ${c.differenceMt} AS difference_mt,
+        ${c.expectedType} AS expected_type,
+        ${c.dueDate}::text AS due_date,
+        ${c.isOverdue} AS is_overdue,
+        ${c.noteType} AS note_type,
+        ${c.noteDetails} AS note_details,
+        ${c.noteUrl} AS note_url,
+        ${c.issuedAt} AS issued_at,
+        ${history ? lateDays : "NULL::int"} AS late_days
+      ${fromSql}
+      ORDER BY ${
+        history
+          ? `${c.issuedAt} DESC NULLS LAST, m.id DESC`
+          : `${c.dueDate} ASC, m.material_received_actual_date ASC, m.id ASC`
+      }
+      LIMIT $${values.length + 1} OFFSET $${values.length + 2}`;
+
+    const [summaryRes, listRes] = await Promise.all([
+      pool.query(summarySql, values),
+      pool.query(listSql, [...values, pageSize, offset]),
+    ]);
+    const summary = toSummary(summaryRes.rows[0]);
+    return {
+      data: listRes.rows,
+      summary,
+      totalItems: summary.total,
+      totalPages: Math.ceil(summary.total / pageSize),
+    };
+  };
+
+  getPurchaseCnDnPending = (options = {}) => this.listPurchaseCnDn({ ...options, history: false });
+
+  getPurchaseCnDnHistory = (options = {}) => this.listPurchaseCnDn({ ...options, history: true });
 }
 
 export default new PurchaseService();

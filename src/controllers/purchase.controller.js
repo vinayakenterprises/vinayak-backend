@@ -335,6 +335,40 @@ class PurchaseController {
     }
   };
 
+  // Purchase CN/DN lists for Accounts (pending notes, and notes Tally has sent)
+  listPurchaseCnDn = (history) => async (req, res, next) => {
+    try {
+      const page = Math.max(1, parseInt(req.query.page, 10) || 1);
+      const pageSize = Math.max(1, Math.min(100, parseInt(req.query.pageSize, 10) || 10));
+      const search = String(req.query.search || "").trim();
+      const { from, to } = readDateRange(req);
+
+      const result = await (history
+        ? purchaseService.getPurchaseCnDnHistory({ page, pageSize, search, from, to })
+        : purchaseService.getPurchaseCnDnPending({ page, pageSize, search, from, to }));
+
+      return res.status(HTTP_STATUS.OK).json({
+        status: "success",
+        data: result.data,
+        summary: result.summary,
+        pagination: {
+          page,
+          pageSize,
+          totalItems: result.totalItems,
+          totalPages: result.totalPages,
+          hasNextPage: page * pageSize < result.totalItems,
+          hasPrevPage: page > 1,
+        },
+      });
+    } catch (err) {
+      next(err);
+    }
+  };
+
+  getPurchaseCnDnPending = this.listPurchaseCnDn(false);
+
+  getPurchaseCnDnHistory = this.listPurchaseCnDn(true);
+
   getDEOQualityConfirmationData = async (req, res, next) => {
     try {
       const page = Math.max(1, parseInt(req.body.page || req.query.page, 10) || 1);
