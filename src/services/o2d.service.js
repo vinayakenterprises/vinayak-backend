@@ -8053,7 +8053,6 @@ class O2dService {
   // Sending pending work report at eod
   async sendDailyPendingWorkReport(recipientEmailOverride = null) {
     try {
-      // 1. Fetch report recipients
       let recipients = [];
 
       if (process.env.COMPANY_NAME === "Vinayak Enterprises") {
@@ -8085,488 +8084,337 @@ class O2dService {
         );
       }
 
-      if (recipients.length === 0) {
-        console.log("No Admin or Executive Assistant found. Skipping email.");
-        return;
+      const [pendingVikasOrders, pendingGaganOrders, pendingCrmTasks] = await Promise.all([
+        this.getVehicleExecutiveAssignedData(null),
+        this.getInvoiceGenerationRequestData(null, true, true),
+        this.getCrmPendingTasks(),
+      ]);
+
+      const allowedCrmTaskNames = new Set([
+        "Intimation & Thank You",
+        "Upload Receiving Proof",
+        "Mark Delivery & Weight",
+        "Quality Confirmation",
+        "Close Complaint",
+        "Assign to Vehicle Executive",
+      ]);
+
+      const relevantCrmTasks = pendingCrmTasks.filter((task) =>
+        allowedCrmTaskNames.has(task.task_name)
+      );
+
+      const pendingCrmByOrder = new Map();
+
+      for (const task of relevantCrmTasks) {
+        const orderId = Number(task.order_id);
+
+        if (!Number.isInteger(orderId)) {
+          throw new Error(`Invalid CRM task order_id: ${task.order_id}`);
+        }
+
+        const orderTasks = pendingCrmByOrder.get(orderId) || [];
+        orderTasks.push(task);
+        pendingCrmByOrder.set(orderId, orderTasks);
       }
 
-      // 2. Fetch pending work for Vehicle Executive (Vikas)
-      const pendingVikasOrders = await pool.query(`
-      SELECT
-      id,
-      client_name,
-      quantity_mt,
-      rod_size,
-      delivery_date,
-      vehicle_arrangement,
-      order_status
-      FROM public.sales_orders
-      WHERE vehicle_arrangement @> '{"assigned_to_vehicle_executive": true}'::jsonb
-        AND NOT (vehicle_arrangement ? 'actual_deliver_date')
-        AND dispatch_info->>'dispatch_type' IS DISTINCT FROM 'Order Cancel'
-        AND delivery_date IS NOT NULL
-        AND created_at >= NOW() - INTERVAL '10 days'
-      ORDER BY id ASC;
-    `);
+      const crmOrderIds = [...pendingCrmByOrder.keys()];
+      const crmStatusResult =
+        crmOrderIds.length === 0
+          ? { rows: [] }
+          : await pool.query(
+              `SELECT
+           so.id,
+           so.client_name,
+           so.invoice_and_dispatch,
+           so.intimation_thankyou,
+           so.receiving_details,
+           so.delivery_and_weight,
+           so.sale_order_generation,
+           so.vehicle_arrangement,
+           COALESCE(complaint_data.complaints, '[]'::json) AS complaints
+         FROM public.sales_orders so
+         LEFT JOIN LATERAL (
+           SELECT COALESCE(
+             json_agg(
+               json_build_object(
+                 'complaint_id', ci.complaint_id,
+                 'complaint_status', ci.complaint_status
+               )
+             ),
+             '[]'::json
+           ) AS complaints
+           FROM public.complaint_info ci
+           WHERE ci.sale_order_id = so.id
+         ) complaint_data ON TRUE
+         WHERE so.id = ANY($1::int[])`,
+              [crmOrderIds]
+            );
 
-      // 3. Fetch pending work for Invoice Executive (Gagan): Invoice, Bilty, Kanta Parchi
-      const pendingGaganOrders = await pool.query(`
-      SELECT
-          so.id AS sale_order_id,
-          so.client_name,
-          so.delivery_date,
-
-          ARRAY_REMOVE(
-              ARRAY[
-                  CASE WHEN inv.has_pending_invoice THEN 'Invoice' END,
-                  CASE WHEN NULLIF(TRIM(so.vehicle_arrangement->>'bilty_url'), '') IS NULL
-                      THEN 'Bilty' END,
-                  CASE WHEN NULLIF(TRIM(so.vehicle_arrangement->>'kanta_parchi_url'), '') IS NULL
-                      THEN 'Kanta Parchi' END
-              ],
-              NULL
-          ) AS pending_documents,
-
-          inv.invoice_numbers
-
-      FROM public.sales_orders so
-
-      CROSS JOIN LATERAL (
-          SELECT
-              COALESCE(
-                  BOOL_OR(
-                      NULLIF(TRIM(invoice->>'invoice'), '') IS NOT NULL
-                      AND NULLIF(TRIM(invoice->>'invoice_url'), '') IS NULL
-                  ),
-                  FALSE
-              ) AS has_pending_invoice,
-
-              ARRAY_AGG(invoice->>'invoice') FILTER (
-                  WHERE NULLIF(TRIM(invoice->>'invoice'), '') IS NOT NULL
-              ) AS invoice_numbers
-
-          FROM jsonb_array_elements(
-              CASE
-                  WHEN jsonb_typeof(so.invoice_and_dispatch->'invoices') = 'array'
-                  THEN so.invoice_and_dispatch->'invoices'
-                  ELSE '[]'::jsonb
-              END
-          ) AS invoice
-      ) inv
-
-      WHERE
-          -- Exclude cancelled orders
-          so.dispatch_info->>'dispatch_type' IS DISTINCT FROM 'Order Cancel'
-
-          -- Require delivery date and actual delivery date
-          AND so.delivery_date IS NOT NULL
-          AND NULLIF(TRIM(so.vehicle_arrangement->>'actual_deliver_date'), '') IS NOT NULL
-
-          -- Orders created within the last 10 days
-          AND so.created_at >= NOW() - INTERVAL '10 days'
-          AND so.created_at <= NOW()
-
-          -- At least one pending document
-          AND (
-              inv.has_pending_invoice
-              OR NULLIF(TRIM(so.vehicle_arrangement->>'bilty_url'), '') IS NULL
-              OR NULLIF(TRIM(so.vehicle_arrangement->>'kanta_parchi_url'), '') IS NULL
-          )
-
-      ORDER BY so.id ASC;
-    `);
-
-      // 4. Fetch pending work for CRM Executive (Intimation, Receiving Proof, Delivery & Weight & Quality)
-      const pendingCrmOrders = await pool.query(`
-        SELECT
-        so.id,
-        so.client_name,
-        so.delivery_date,
-        so.invoice_and_dispatch,
-        so.intimation_thankyou,
-        so.receiving_details,
-        so.delivery_and_weight
-
-    FROM public.sales_orders so
-
-    WHERE
-        -- Invoice completion or actual dispatch must exist
-        (
-            so.invoice_and_dispatch ? 'invoice_completed_at'
-            OR so.invoice_and_dispatch ? 'actual_dispatch_date'
-        )
-
-        -- Orders created within the last 10 days
-        AND so.created_at >= NOW() - INTERVAL '10 days'
-        AND so.created_at <= NOW()
-
-        AND (
-            -- A. Intimation pending
-            (
-                NULLIF(TRIM(so.invoice_and_dispatch->>'invoice_completed_at'), '') IS NOT NULL
-                AND NULLIF(TRIM(so.intimation_thankyou->>'completed_at'), '') IS NULL
-            )
-
-            OR
-
-            -- B. Receiving Proof pending
-            (
-                NULLIF(TRIM(so.invoice_and_dispatch->>'invoice_completed_at'), '') IS NOT NULL
-                AND NULLIF(TRIM(so.receiving_details->>'completion_timestamp'), '') IS NULL
-            )
-
-            OR
-
-            -- C. Delivery & Weight & Quality pending
-            (
-                NULLIF(TRIM(so.delivery_and_weight->>'actual_delivery_timestamp'), '') IS NULL
-                AND NULLIF(TRIM(so.delivery_and_weight->>'actual_delivery_date'), '') IS NULL
-                AND COALESCE(
-                    NULLIF(TRIM(so.delivery_and_weight->>'delivery_status'), ''),
-                    ''
-                ) <> 'Delivered'
-            )
-        )
-
-    ORDER BY so.id ASC;
-      `);
-
-      // 5. Reference date and time
       const now = new Date();
       const reportDateStr = emailDateFormatter.format(now);
+      const formattedDate = dateFormatter.format(now);
 
-      // 6. Process Vehicle Executive tasks: ONLY LATE orders (current time > planned delivery cutoff in working calendar)
-      const vikasItems = [];
-      for (const order of pendingVikasOrders.rows) {
+      const escapeHtml = (value) =>
+        String(value ?? "-").replace(/[&<>"']/g, (char) => {
+          const entities = {
+            "&": "&amp;",
+            "<": "&lt;",
+            ">": "&gt;",
+            '"': "&quot;",
+            "'": "&#39;",
+          };
+
+          return entities[char];
+        });
+
+      const hasValue = (value) => String(value ?? "").trim() !== "";
+
+      const renderChecklistBadge = (isPresent) => {
+        if (isPresent == null) {
+          return `<span style="color:#94a3b8;">—</span>`;
+        }
+
+        return isPresent
+          ? `<span style="display:inline-block;padding:2px 8px;border-radius:4px;font-size:13px;font-weight:700;background:#dcfce7;color:#166534;border:1px solid #bbf7d0;">✓</span>`
+          : `<span style="display:inline-block;padding:2px 8px;border-radius:4px;font-size:13px;font-weight:700;background:#fee2e2;color:#991b1b;border:1px solid #fecaca;">✗</span>`;
+      };
+
+      const vikasItems = pendingVikasOrders.map((order) => {
         const delay = getVehicleWorkingDelay(order.delivery_date, now);
-        // Exclude orders that are pending but within limit / not late
-        if (!delay.isOverdue) continue;
 
-        vikasItems.push({
+        return {
           id: order.id,
           client_name: order.client_name || "-",
           quantity_mt: order.quantity_mt ? `${order.quantity_mt} MT` : "-",
-          rod_size: order.rod_size || "-",
-          delivery_date: order.delivery_date
-            ? dateFormatter.format(new Date(order.delivery_date))
-            : "-",
-          planned_date: delay.plannedDate,
-          isOverdue: true,
-          delayText: delay.delayText,
-        });
-      }
+          planned_date: delay.plannedDate || "-",
+          isOverdue: delay.isOverdue,
+          delayText: delay.delayText || "Pending",
+        };
+      });
 
-      // 7. Process Invoice Executive tasks: ONLY LATE orders (current time > planned delivery cutoff at 18:00 IST in working hours)
-      const gaganItems = [];
-      for (const order of pendingGaganOrders.rows) {
-        const plannedTarget = getPlannedDeliveryTargetDate(order.delivery_date);
-        if (!plannedTarget) continue;
+      const gaganItems = pendingGaganOrders.map((order) => {
+        const invoiceInfo = order.invoice_and_dispatch || {};
+        const vehicleInfo = order.vehicle_arrangement || {};
+        const invoices = Array.isArray(invoiceInfo.invoices) ? invoiceInfo.invoices : [];
 
-        const diffHours = getWorkingHoursDiff(plannedTarget, now);
-        // Exclude orders that are pending but not yet late
-        if (diffHours === null || diffHours <= 0) continue;
+        const invoiceNumbers = invoices
+          .map((invoice) => String(invoice?.invoice || "").trim())
+          .filter(Boolean);
 
-        const pendingDocs = Array.isArray(order.pending_documents) ? order.pending_documents : [];
-        const invoiceNums = Array.isArray(order.invoice_numbers)
-          ? order.invoice_numbers.filter(Boolean)
-          : [];
+        const hasMissingPdf = invoices.some((invoice) => !hasValue(invoice?.invoice_url));
 
-        const isInvoiceMissing = pendingDocs.includes("Invoice") || invoiceNums.length === 0;
-        const isInvoicePresent = !isInvoiceMissing;
+        const pendingDocuments = [];
 
-        const isKantaParchiMissing = pendingDocs.includes("Kanta Parchi");
-        const isKantaParchiPresent = !isKantaParchiMissing;
-
-        const isBiltyMissing = pendingDocs.includes("Bilty");
-        const isBiltyPresent = !isBiltyMissing;
-
-        const invoiceNumStr = invoiceNums.length > 0 ? invoiceNums.join(", ") : "-";
-
-        gaganItems.push({
-          id: order.sale_order_id,
-          client_name: order.client_name || "-",
-          invoice_number: invoiceNumStr,
-          isInvoicePresent,
-          isKantaParchiPresent,
-          isBiltyPresent,
-        });
-      }
-
-      // 8. Process CRM Executive tasks: ONLY include orders with AT LEAST ONE LATE task
-      const crmItems = [];
-
-      for (const order of pendingCrmOrders.rows) {
-        const invoiceCompletedAt = order.invoice_and_dispatch?.invoice_completed_at;
-        const dispatchDate = order.invoice_and_dispatch?.actual_dispatch_date;
-        const intimationCompletedAt = order.intimation_thankyou?.completed_at;
-
-        // A. Intimation & Thank you (invoice_completed_at + 17 working hours)
-        const isIntimationCompleted = !!(
-          order.intimation_thankyou?.completed_at &&
-          String(order.intimation_thankyou.completed_at).trim() !== ""
-        );
-
-        let intimationStatus = { state: "pending" };
-        if (isIntimationCompleted) {
-          intimationStatus = { state: "completed" };
-        } else if (invoiceCompletedAt) {
-          const plannedIntimation = getPlannedIntimationDate(invoiceCompletedAt);
-          if (plannedIntimation) {
-            const delayText = formatWorkingDelay(plannedIntimation, now);
-            if (delayText) {
-              intimationStatus = { state: "overdue", delayText };
-            } else {
-              intimationStatus = { state: "within_limit" };
-            }
-          }
+        if (!hasValue(invoiceInfo.invoice_completed_at)) {
+          pendingDocuments.push("Invoice");
         }
 
-        // B. Receiving Proof (intimation_completed_at + 9 working hours / fallback invoice + 26h)
-        const isReceivingCompleted = !!(
-          order.receiving_details?.completion_timestamp &&
-          String(order.receiving_details.completion_timestamp).trim() !== ""
-        );
-
-        let receivingStatus = { state: "pending" };
-        if (isReceivingCompleted) {
-          receivingStatus = { state: "completed" };
-        } else {
-          const plannedReceiving = getPlannedReceivingDate(
-            intimationCompletedAt,
-            invoiceCompletedAt
-          );
-          if (plannedReceiving) {
-            const delayText = formatWorkingDelay(plannedReceiving, now);
-            if (delayText) {
-              receivingStatus = { state: "overdue", delayText };
-            } else {
-              receivingStatus = { state: "within_limit" };
-            }
-          }
-        }
-
-        // C. Delivery & Weight & Quality (actual_dispatch_date + 9 working hours, fallback invoiceCompletedAt)
-        const isDeliveryWeightCompleted = !!(
-          order.delivery_and_weight?.actual_delivery_timestamp ||
-          order.delivery_and_weight?.actual_delivery_date ||
-          order.delivery_and_weight?.delivery_status === "Delivered"
-        );
-
-        let deliveryStatus = { state: "pending" };
-        if (isDeliveryWeightCompleted) {
-          deliveryStatus = { state: "completed" };
-        } else {
-          const deliveryBaseDate = dispatchDate || invoiceCompletedAt;
-          if (deliveryBaseDate) {
-            const plannedDeliveryWeight = getPlannedDeliveryAndWeightDate(deliveryBaseDate);
-            if (plannedDeliveryWeight) {
-              const delayText = formatWorkingDelay(plannedDeliveryWeight, now);
-              if (delayText) {
-                deliveryStatus = { state: "overdue", delayText };
-              } else {
-                deliveryStatus = { state: "within_limit" };
-              }
-            }
-          }
-        }
-
-        // Only include order if it has at least one overdue/late task
         if (
-          intimationStatus.state === "overdue" ||
-          receivingStatus.state === "overdue" ||
-          deliveryStatus.state === "overdue"
+          hasMissingPdf ||
+          (hasValue(invoiceInfo.invoice_completed_at) && invoices.length === 0)
         ) {
-          crmItems.push({
-            id: order.id,
-            client_name: order.client_name || "-",
-            intimation: intimationStatus,
-            receiving: receivingStatus,
-            delivery: deliveryStatus,
-          });
+          pendingDocuments.push("Invoice PDF");
         }
-      }
 
-      const totalPending = vikasItems.length + gaganItems.length + crmItems.length;
+        if (!hasValue(vehicleInfo.bilty_url)) {
+          pendingDocuments.push("Bilty");
+        }
 
-      // 9. Unified Checklist Badge Renderer (for Invoice Executive & CRM Executive)
-      const renderChecklistBadge = (item) => {
-        if (item === true || item?.state === "completed" || item?.isCompleted) {
-          return `<span style="display: inline-block; padding: 2px 8px; border-radius: 4px; font-size: 13px; font-weight: 700; background-color: #dcfce7; color: #166534; border: 1px solid #bbf7d0;">✓</span>`;
+        if (!hasValue(vehicleInfo.kanta_parchi_url)) {
+          pendingDocuments.push("Kanta Parchi");
         }
-        if (item === false || item?.state === "overdue" || item?.isOverdue) {
-          const delayDiv = item?.delayText
-            ? `<div style="font-size: 10px; color: #dc2626; font-weight: 600; margin-top: 3px; white-space: nowrap;">${item.delayText}</div>`
-            : "";
-          return `
-            <span style="display: inline-block; padding: 2px 8px; border-radius: 4px; font-size: 13px; font-weight: 700; background-color: #fee2e2; color: #991b1b; border: 1px solid #fecaca;">✗</span>
-            ${delayDiv}
-          `;
-        }
-        if (item === "within_limit" || item?.state === "within_limit" || item?.isWithinLimit) {
-          return `<span style="display: inline-block; padding: 2px 7px; border-radius: 4px; font-size: 11px; font-weight: 600; background-color: #dcfce7; color: #166534; border: 1px solid #bbf7d0; white-space: nowrap;">Within Limit</span>`;
-        }
-        return `<span style="color: #94a3b8; font-weight: 600;">-</span>`;
+
+        return {
+          id: order.id,
+          client_name: order.client_name || "-",
+          invoice_number: invoiceNumbers.join(", ") || "-",
+          isInvoicePresent:
+            !pendingDocuments.includes("Invoice") && !pendingDocuments.includes("Invoice PDF"),
+          isKantaParchiPresent: !pendingDocuments.includes("Kanta Parchi"),
+          isBiltyPresent: !pendingDocuments.includes("Bilty"),
+        };
+      });
+
+      const crmItems = crmStatusResult.rows.map((order) => {
+        const orderTasks = pendingCrmByOrder.get(Number(order.id)) || [];
+        const saleOrderGeneration = order.sale_order_generation || {};
+        const vehicleInfo = order.vehicle_arrangement || {};
+        const pendingNames = new Set(orderTasks.map((task) => task.task_name));
+        const complaints = Array.isArray(order.complaints) ? order.complaints : [];
+
+        const invoiceInfo = order.invoice_and_dispatch || {};
+        const intimationInfo = order.intimation_thankyou || {};
+        const receivingInfo = order.receiving_details || {};
+        const deliveryInfo = order.delivery_and_weight || {};
+        const isDelivered = deliveryInfo.delivery_status === "Delivered";
+
+        const getTaskStatus = (taskName, isApplicable, isCompleted) => {
+          if (pendingNames.has(taskName)) return false;
+          if (!isApplicable) return null;
+          return Boolean(isCompleted);
+        };
+
+        const pendingCloseComplaints = orderTasks
+          .filter((task) => task.task_name === "Close Complaint")
+          .map((task) => `Complaint #${task.complaint_id} (${task.complaint_status || "Pending"})`);
+
+        const allComplaintsClosed =
+          complaints.length > 0 &&
+          complaints.every(
+            (complaint) =>
+              String(complaint.complaint_status || "")
+                .trim()
+                .toLowerCase() === "closed"
+          );
+
+        return {
+          id: order.id,
+          client_name: order.client_name || "-",
+          intimation: getTaskStatus(
+            "Intimation & Thank You",
+            hasValue(invoiceInfo.invoice_completed_at),
+            hasValue(intimationInfo.completed_at)
+          ),
+          receiving: getTaskStatus(
+            "Upload Receiving Proof",
+            hasValue(invoiceInfo.invoice_completed_at),
+            hasValue(receivingInfo.completion_timestamp)
+          ),
+          delivery: getTaskStatus(
+            "Mark Delivery & Weight",
+            hasValue(invoiceInfo.invoice_completed_at) ||
+              hasValue(invoiceInfo.actual_dispatch_date),
+            hasValue(deliveryInfo.actual_delivery_timestamp) ||
+              hasValue(deliveryInfo.actual_delivery_date) ||
+              isDelivered
+          ),
+          quality: getTaskStatus(
+            "Quality Confirmation",
+            isDelivered,
+            ["Yes", "No within TAT", "NO without TAT"].includes(
+              String(deliveryInfo.quality_confirmation_status || "").trim()
+            )
+          ),
+          assignVehicleExecutive: getTaskStatus(
+            "Assign to Vehicle Executive",
+            String(saleOrderGeneration.sent_for_so || "") === "true",
+            String(vehicleInfo.assigned_to_vehicle_executive || "") === "true"
+          ),
+          closeComplaint: getTaskStatus(
+            "Close Complaint",
+            complaints.length > 0,
+            allComplaintsClosed
+          ),
+          pendingCloseComplaints,
+        };
+      });
+
+      // const totalPending = vikasItems.length + gaganItems.length + relevantCrmTasks.length;
+      const totalPending = vikasItems.length + gaganItems.length + relevantCrmTasks.length;
+
+      const getStatusBadge = (item) => {
+        const color = item.isOverdue
+          ? "background:#fee2e2;color:#991b1b;border:1px solid #fecaca;"
+          : "background:#dcfce7;color:#166534;border:1px solid #bbf7d0;";
+
+        return `<span style="display:inline-block;padding:3px 8px;border-radius:4px;font-size:11px;font-weight:600;${color}">${escapeHtml(item.delayText)}</span>`;
       };
 
-      // Status badge for Vehicle Executive
-      const getStatusBadge = (item) => `
-      <span style="
-        display: inline-block;
-        padding: 3px 8px;
-        border-radius: 4px;
-        font-size: 11px;
-        font-weight: 600;
-        ${
-          item.isOverdue
-            ? "background-color: #fee2e2; color: #991b1b; border: 1px solid #fecaca;"
-            : "background-color: #dcfce7; color: #166534; border: 1px solid #bbf7d0;"
-        }
-      ">
-        ${item.delayText}
-      </span>
-    `;
-
-      // 10. Generate Vehicle Executive HTML rows
       const vikasRowsHtml =
         vikasItems.length === 0
-          ? `
-          <tr>
-            <td colspan="5" style="
-              padding: 16px;
-              text-align: center;
-              color: #16a34a;
-              background-color: #f0fdf4;
-              font-weight: 500;
-            ">
-              ✓ No late tasks for Vehicle Executive (Vikas Kr). All work completed or on schedule.
-            </td>
-          </tr>
-        `
+          ? `<tr><td colspan="5" style="padding:16px;text-align:center;color:#16a34a;">No Vehicle Executive pending tasks.</td></tr>`
           : vikasItems
               .map(
                 (item) => `
-                <tr style="border-bottom: 1px solid #e2e8f0;">
-                  <td style="padding: 10px 12px; font-weight: 600; color: #1e293b;">#${item.id}</td>
-                  <td style="padding: 10px 12px; color: #334155;">${item.client_name}</td>
-                  <td style="padding: 10px 12px; color: #334155;">${item.quantity_mt}</td>
-                  <td style="padding: 10px 12px; color: #334155;">${item.planned_date}</td>
-                  <td style="padding: 10px 12px;">${getStatusBadge(item)}</td>
+                <tr style="border-bottom:1px solid #e2e8f0;">
+                  <td style="padding:10px 12px;font-weight:600;">#${escapeHtml(item.id)}</td>
+                  <td style="padding:10px 12px;">${escapeHtml(item.client_name)}</td>
+                  <td style="padding:10px 12px;">${escapeHtml(item.quantity_mt)}</td>
+                  <td style="padding:10px 12px;">${escapeHtml(item.planned_date)}</td>
+                  <td style="padding:10px 12px;">${getStatusBadge(item)}</td>
                 </tr>
               `
               )
               .join("");
 
-      // 11. Generate Invoice Executive HTML rows (Checklist: Order ID, Invoice No, Invoice PDF, Kanta Parchi, Bilty)
       const gaganRowsHtml =
         gaganItems.length === 0
-          ? `
-          <tr>
-            <td colspan="5" style="
-              padding: 16px;
-              text-align: center;
-              color: #16a34a;
-              background-color: #f0fdf4;
-              font-weight: 500;
-            ">
-              ✓ No late documents for Invoice Executive (Vikas Accountant). All Invoices, Kanta Parchi, and Bilty uploaded or on schedule.
-            </td>
-          </tr>
-        `
+          ? `<tr><td colspan="5" style="padding:16px;text-align:center;color:#16a34a;">No Invoice Executive pending tasks.</td></tr>`
           : gaganItems
               .map(
                 (item) => `
-                <tr style="border-bottom: 1px solid #e2e8f0;">
-                  <td style="padding: 10px 12px; font-weight: 600; color: #1e293b;">
-                    #${item.id}
-                    ${
-                      item.client_name && item.client_name !== "-"
-                        ? `<div style="font-size: 11px; font-weight: 400; color: #64748b; margin-top: 2px;">${item.client_name}</div>`
-                        : ""
-                    }
+                <tr style="border-bottom:1px solid #e2e8f0;">
+                  <td style="padding:10px 12px;font-weight:600;">
+                    #${escapeHtml(item.id)}
+                    <div style="font-size:11px;font-weight:400;color:#64748b;">${escapeHtml(item.client_name)}</div>
                   </td>
-                  <td style="padding: 10px 12px; font-weight: 600; color: #1e293b;">
-                    ${item.invoice_number}
-                  </td>
-                  <td style="padding: 10px 12px; text-align: center;">
-                    ${renderChecklistBadge(item.isInvoicePresent)}
-                  </td>
-                  <td style="padding: 10px 12px; text-align: center;">
-                    ${renderChecklistBadge(item.isKantaParchiPresent)}
-                  </td>
-                  <td style="padding: 10px 12px; text-align: center;">
-                    ${renderChecklistBadge(item.isBiltyPresent)}
-                  </td>
+                  <td style="padding:10px 12px;">${escapeHtml(item.invoice_number)}</td>
+                  <td style="padding:10px 12px;text-align:center;">${renderChecklistBadge(item.isInvoicePresent)}</td>
+                  <td style="padding:10px 12px;text-align:center;">${renderChecklistBadge(item.isKantaParchiPresent)}</td>
+                  <td style="padding:10px 12px;text-align:center;">${renderChecklistBadge(item.isBiltyPresent)}</td>
                 </tr>
               `
               )
               .join("");
-
-      // 12. Generate CRM Executive HTML rows (Checklist: Order ID, Intimation, Receiving Proof, Delivery & Weight)
       const crmRowsHtml =
         crmItems.length === 0
-          ? `
-          <tr>
-            <td colspan="4" style="
-              padding: 16px;
-              text-align: center;
-              color: #16a34a;
-              background-color: #f0fdf4;
-              font-weight: 500;
-            ">
-              ✓ No late tasks for CRM Executive. All Intimation, Receiving, and Delivery details completed or on schedule.
-            </td>
-          </tr>
-        `
+          ? `<tr><td colspan="6" style="padding:16px;text-align:center;color:#16a34a;">No CRM pending tasks.</td></tr>`
           : crmItems
               .map(
                 (item) => `
-                <tr style="border-bottom: 1px solid #e2e8f0;">
-                  <td style="padding: 10px 12px; font-weight: 600; color: #1e293b;">
-                    #${item.id}
-                    ${
-                      item.client_name && item.client_name !== "-"
-                        ? `<div style="font-size: 11px; font-weight: 400; color: #64748b; margin-top: 2px;">${item.client_name}</div>`
-                        : ""
-                    }
-                  </td>
-                  <td style="padding: 10px 12px; text-align: center;">
-                    ${renderChecklistBadge(item.intimation)}
-                  </td>
-                  <td style="padding: 10px 12px; text-align: center;">
-                    ${renderChecklistBadge(item.receiving)}
-                  </td>
-                  <td style="padding: 10px 12px; text-align: center;">
-                    ${renderChecklistBadge(item.delivery)}
-                  </td>
-                </tr>
-              `
+            <tr style="border-bottom:1px solid #e2e8f0;">
+              <td style="padding:10px 12px;font-weight:600;">
+                #${escapeHtml(item.id)}
+                <div style="font-size:11px;font-weight:400;color:#64748b;">
+                  ${escapeHtml(item.client_name)}
+                </div>
+              </td>
+              <td style="padding:10px 12px;text-align:center;">${renderChecklistBadge(item.intimation)}</td>
+              <td style="padding:10px 12px;text-align:center;">${renderChecklistBadge(item.receiving)}</td>
+              <td style="padding:10px 12px;text-align:center;">${renderChecklistBadge(item.delivery)}</td>
+              <td style="padding:10px 12px;text-align:center;">${renderChecklistBadge(item.quality)}</td>
+              <td style="padding:10px 12px;text-align:center;">
+  ${renderChecklistBadge(item.assignVehicleExecutive)}
+</td>
+              <td style="padding:10px 12px;">
+                ${renderChecklistBadge(item.closeComplaint)}
+                ${
+                  item.pendingCloseComplaints.length
+                    ? item.pendingCloseComplaints
+                        .map(
+                          (complaint) => `
+                            <div style="margin-top:4px;font-size:11px;color:#991b1b;">
+                              ${escapeHtml(complaint)}
+                            </div>
+                          `
+                        )
+                        .join("")
+                    : ""
+                }
+              </td>
+            </tr>
+          `
               )
               .join("");
 
-      // 13. Prepare email subject and shared replacements
-      const appName = config.branding.companyName;
-      const formattedDate = dateFormatter.format(now);
-
       const subject =
         totalPending > 0
-          ? `⚠️ Daily Late Work Report: ${totalPending} Overdue Task${
-              totalPending > 1 ? "s" : ""
-            } - ${formattedDate}`
-          : `✅ Daily Work Report: All Clear (No Overdue Tasks) - ${formattedDate}`;
+          ? `Daily Pending Work Report: ${totalPending} Pending Task${totalPending === 1 ? "" : "s"} - ${formattedDate}`
+          : `Daily Pending Work Report: All Clear - ${formattedDate}`;
 
       const replacements = {
-        appName,
+        appName: config.branding.companyName,
         report_date: reportDateStr,
         total_pending: String(totalPending),
         total_vikas_pending: String(vikasItems.length),
         total_gagan_pending: String(gaganItems.length),
-        total_crm_pending: String(crmItems.length),
+        // total_crm_pending: String(relevantCrmTasks.length),
+        total_crm_pending: String(relevantCrmTasks.length),
         vikas_rows: vikasRowsHtml,
         gagan_rows: gaganRowsHtml,
         crm_rows: crmRowsHtml,
       };
 
-      // 11. Send the report to every eligible recipient
       for (const recipient of recipients) {
         await sendMail({
           to: recipient.email_id,
@@ -8582,7 +8430,8 @@ class O2dService {
         console.log(`CRON: Successfully sent daily pending work report to ${recipient.email_id}`);
       }
     } catch (error) {
-      console.error("CRON Error during generating pending end of day work report:", error.message);
+      console.error("CRON Error during generating pending end of day work report:", error);
+      throw error;
     }
   }
 
