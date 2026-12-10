@@ -941,7 +941,8 @@ class PurchaseController {
         });
       }
 
-      if (!["Partial", "Complete"].includes(status)) {
+      // Receipt status only (the PO is closed separately by mark-po-complete); defaults to Complete
+      if (status !== undefined && status !== "" && !["Partial", "Complete"].includes(status)) {
         return res.status(HTTP_STATUS.BAD_REQUEST).json({
           status: "error",
           message: "status must be 'Partial' or 'Complete'",
@@ -1026,6 +1027,30 @@ class PurchaseController {
         status: "success",
         message: "Material receiving completed successfully",
         data: updatedPurchase,
+      });
+    } catch (err) {
+      next(err);
+    }
+  };
+
+  markPurchaseOrderComplete = async (req, res, next) => {
+    try {
+      const purchaseId = parseInt(req.body.purchase_id, 10);
+      if (!Number.isSafeInteger(purchaseId) || purchaseId <= 0) {
+        return res.status(HTTP_STATUS.BAD_REQUEST).json({
+          status: "error",
+          message: "purchase_id is required",
+        });
+      }
+      const data = await purchaseService.markPurchaseOrderComplete({
+        purchaseId,
+        remarks: req.body.remarks,
+        user: req.user,
+      });
+      return res.status(HTTP_STATUS.OK).json({
+        status: "success",
+        message: `PO #${purchaseId} marked complete`,
+        data,
       });
     } catch (err) {
       next(err);

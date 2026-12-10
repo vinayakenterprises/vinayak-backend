@@ -38,10 +38,14 @@ const PO_DISPATCH_AGGREGATES = `LEFT JOIN LATERAL (
       AS dispatched_mt,
     COALESCE(SUM(m.material_received_qty_mt) FILTER (
       WHERE m.status IS DISTINCT FROM 'Replacement' AND m.material_received_actual_date IS NOT NULL
-    ), 0) AS received_mt
+    ), 0) AS received_mt,
+    COALESCE(SUM(m.dispatched_quantity) FILTER (WHERE m.status = 'Dispatched'), 0) AS in_transit_mt,
+    COALESCE(ARRAY_AGG(m.id ORDER BY m.id) FILTER (WHERE m.status = 'Dispatched'), '{}') AS in_transit_ids
   FROM public.material_received_information m
   WHERE m.purchase_id = p.id
 ) agg ON true`;
+
+const ORDER_COMPLETE = PURCHASE_ORDER_STAGES.complete_order_receive_stage;
 
 // ---------- Purchase Summary payment totals ----------
 // Same rules as computeReceiptMetrics in the frontend's PurchaseSummary.jsx: change both together.
@@ -926,9 +930,13 @@ class PurchaseService {
             WHERE m.purchase_id = p.id
           ),
           '[]'::json
-        ) AS material_received_entries
+        ) AS material_received_entries,
+        agg.received_mt,
+        agg.in_transit_mt,
+        agg.in_transit_ids
       FROM public.purchases p
       LEFT JOIN public.vendors_data vd ON p.vendor_id = vd.id
+      ${PO_DISPATCH_AGGREGATES}
       ${baseCondition}
       ${searchCondition}
       ${dateCondition}
@@ -1956,6 +1964,9 @@ class PurchaseService {
         throw new Error(`Purchase order #${purchaseId} not found`);
       }
       const purchase = getRes.rows[0];
+      if (purchase.order_status === ORDER_COMPLETE) {
+        throw new BadRequestError(`PO #${purchaseId} is already marked complete`);
+      }
 
       // One receipt per vendor invoice number per financial year
       await assertInvoiceUniqueForVendorFY(client, { purchaseId, invoiceNo: invoice_number });
@@ -2265,6 +2276,14 @@ class PurchaseService {
         throw new Error(`Entry #${receivingId} does not belong to PO #${resolvedPurchaseId}`);
       }
 
+      const poStatusRes = await client.query(
+        `SELECT order_status FROM public.purchases WHERE id = $1 FOR UPDATE`,
+        [resolvedPurchaseId]
+      );
+      if (poStatusRes.rows[0]?.order_status === ORDER_COMPLETE) {
+        throw new BadRequestError(`PO #${resolvedPurchaseId} is already marked complete`);
+      }
+
       let existingDocs = existingRow.documents || {};
       if (typeof existingDocs === "string") {
         try {
@@ -2314,18 +2333,17 @@ class PurchaseService {
         receivingId,
       ]);
 
-      let orderStatus = PURCHASE_ORDER_STAGES.partial_order_receive_stage;
-      if (finalStatus === "Complete") {
-        orderStatus = PURCHASE_ORDER_STAGES.complete_order_receive_stage;
-      }
-
+      // A receipt never closes the PO: only markPurchaseOrderComplete does
       const updatePOQuery = `
       UPDATE public.purchases
       SET order_status = $1, updated_at = CURRENT_TIMESTAMP
       WHERE id = $2
       RETURNING *
     `;
-      const updatePORes = await client.query(updatePOQuery, [orderStatus, resolvedPurchaseId]);
+      const updatePORes = await client.query(updatePOQuery, [
+        PURCHASE_ORDER_STAGES.partial_order_receive_stage,
+        resolvedPurchaseId,
+      ]);
       const updatedPurchase = updatePORes.rows[0];
 
       const entriesQuery = `
@@ -2363,6 +2381,76 @@ class PurchaseService {
     } catch (err) {
       await client.query("ROLLBACK");
       console.error("Error in addMaterialReceiveEntry service:", err.message);
+      throw err;
+    } finally {
+      client.release();
+    }
+  };
+
+  /**
+   * Close a PO by hand: it leaves Assigned Work and moves to Work History.
+   * Refused while a dispatch is still in transit; remarks are required when closing short.
+   */
+  markPurchaseOrderComplete = async ({ purchaseId, remarks, user }) => {
+    const note = typeof remarks === "string" ? remarks.trim() : "";
+    const client = await pool.connect();
+    try {
+      await client.query("BEGIN");
+      const { rows } = await client.query(
+        `SELECT p.id, p.quantity, p.order_status,
+                p.accounts_info ? 'po_completed_at' AS po_created,
+                agg.received_mt, agg.in_transit_mt, agg.in_transit_ids
+         FROM public.purchases p
+         ${PO_DISPATCH_AGGREGATES}
+         WHERE p.id = $1
+         FOR UPDATE OF p`,
+        [purchaseId]
+      );
+      const po = rows[0];
+      if (!po) throw new NotFoundError(`PO #${purchaseId} not found`);
+      if (!po.po_created) throw new BadRequestError(`PO #${purchaseId} is not created in Tally yet`);
+      if (po.order_status === ORDER_COMPLETE) {
+        throw new BadRequestError(`PO #${purchaseId} is already marked complete`);
+      }
+      if (po.in_transit_ids.length > 0) {
+        const ids = po.in_transit_ids.map((id) => `MR #${id}`).join(", ");
+        throw new BadRequestError(
+          `Receive the dispatches still in transit before closing PO #${purchaseId}: ${ids}`
+        );
+      }
+
+      const orderedMt = Number(po.quantity) || 0;
+      const receivedMt = Number(po.received_mt) || 0;
+      const shortMt = Math.max(0, Math.round((orderedMt - receivedMt) * 1000) / 1000);
+      if (shortMt > 0 && !note) {
+        throw new BadRequestError(
+          `PO #${purchaseId} is ${shortMt} MT short of the ordered quantity: remarks are required to close it`
+        );
+      }
+
+      const orderCompletion = {
+        completed_at: new Date().toISOString(),
+        completed_by: user?.id ?? null,
+        completed_by_name: user?.username ?? null,
+        remarks: note || null,
+        ordered_mt: orderedMt,
+        received_mt: receivedMt,
+        short_mt: shortMt,
+      };
+      const updated = await client.query(
+        `UPDATE public.purchases
+         SET order_status = $1,
+             accounts_info = jsonb_set(COALESCE(accounts_info, '{}'::jsonb), '{order_completion}', $2::jsonb),
+             updated_at = CURRENT_TIMESTAMP
+         WHERE id = $3
+         RETURNING id, order_status, accounts_info->'order_completion' AS order_completion`,
+        [ORDER_COMPLETE, JSON.stringify(orderCompletion), purchaseId]
+      );
+      await client.query("COMMIT");
+      return updated.rows[0];
+    } catch (err) {
+      await client.query("ROLLBACK");
+      console.error("Error in markPurchaseOrderComplete service:", err.message);
       throw err;
     } finally {
       client.release();

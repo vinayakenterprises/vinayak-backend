@@ -133,6 +133,9 @@ router.post(
   purchaseController.addMaterialReceiveEntry
 );
 
+// Close a PO by hand (a receipt never closes it): it moves from Assigned Work to Work History
+router.post("/mark-po-complete", authMiddleware, purchaseController.markPurchaseOrderComplete);
+
 // 4. NEW: Step 2 list - Fetch Material Receiving History
 router.post(
   "/ppc-receiving-history-data",
