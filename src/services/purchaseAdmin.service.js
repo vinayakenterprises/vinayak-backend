@@ -1,6 +1,20 @@
 // Read-only purchase reporting for the Admin dashboard ("Purchase Overview").
 // Every money value comes from Tally (purchase_details_tally); nothing is calculated here.
 import pool from "../config/database.js";
+import {
+  REPLACEMENT_OVERDUE,
+  REPLACEMENT_PLANNED_DATE,
+  REPLACEMENT_STATE,
+  TODAY_IST,
+  isIsoDate,
+  istDate,
+} from "../utils/helpers/purchaseFilters.js";
+import {
+  collectPoDocuments,
+  collectReceiptDocuments,
+  countDocuments,
+} from "../utils/helpers/purchaseDocuments.js";
+import { BadRequestError, NotFoundError } from "../errors/customErrors.js";
 
 const MAX_PAGE_SIZE = 100;
 const DEFAULT_PAGE_SIZE = 10;
@@ -26,8 +40,6 @@ const TALLY_CN_DN_URL = `COALESCE(
   m.purchase_details_tally->>'cn_dn_document_url'
 )`;
 
-const TODAY_IST = `(now() AT TIME ZONE 'Asia/Kolkata')::date`;
-const istDate = (expr) => `((${expr}) AT TIME ZONE 'Asia/Kolkata')::date`;
 
 // Material receive TAT: planned = the date entered on the PO (consignment copy only if the PO has none)
 const RECEIVE_PLANNED_DATE = `COALESCE(p.material_receive_date, ${istDate("m.material_received_planned_date")})`;
@@ -71,23 +83,6 @@ const RECEIPT_STATE = `(CASE
   ELSE 'Awaiting Receipt'
 END)`;
 
-// Replacement row lifecycle: raised -> dispatched -> received in-house -> inspected
-const REPLACEMENT_PLANNED_DATE = `COALESCE(
-  NULLIF(m.quality_information->>'replacement_planned_date', ''),
-  to_char(m.material_received_planned_date AT TIME ZONE 'Asia/Kolkata', 'YYYY-MM-DD')
-)`;
-const REPLACEMENT_STATE = `(CASE
-  WHEN m.quality_information->>'status' IN ('Okay', 'Not Okay') THEN 'Inspected'
-  WHEN m.replacement_material_information ? 'inhouse_replacement_info' THEN 'Received'
-  WHEN COALESCE(m.geo_tagged_images ? 'dispatch_info', false)
-    OR COALESCE(m.replacement_material_information ? 'dispatch_info', false) THEN 'In Transit'
-  ELSE 'Awaiting Dispatch'
-END)`;
-const REPLACEMENT_OVERDUE = `(m.quality_information->>'status' IS NULL
-  AND NOT COALESCE(m.replacement_material_information ? 'inhouse_replacement_info', false)
-  AND ${REPLACEMENT_PLANNED_DATE} IS NOT NULL
-  AND (${REPLACEMENT_PLANNED_DATE})::date < ${TODAY_IST})`;
-
 const toPagination = (page, pageSize, totalItems) => {
   const totalPages = Math.max(1, Math.ceil(totalItems / pageSize));
   return {
@@ -106,7 +101,6 @@ const readPaging = ({ page, limit }) => {
   return { page: safePage, pageSize: safeLimit, offset: (safePage - 1) * safeLimit };
 };
 
-const isIsoDate = (value) => typeof value === "string" && /^\d{4}-\d{2}-\d{2}$/.test(value);
 
 /** Collects WHERE clauses and positional params */
 class Filters {
@@ -586,6 +580,84 @@ class PurchaseAdminService {
       ${filters.where}`;
 
     return runPagedQuery(selectSql, filters, paging, "ORDER BY pos DESC, vendor_name ASC");
+  }
+
+  /**
+   * Every uploaded document of a PO (purchase_id: the PO PDF and all its receipts) or of one
+   * receipt (receipt_id: that receipt and its PO's PDF), grouped by receipt and workflow stage.
+   */
+  async getDocuments({ purchase_id: purchaseIdRaw, receipt_id: receiptIdRaw }) {
+    const purchaseIdIn = Number.parseInt(purchaseIdRaw, 10);
+    const receiptId = Number.parseInt(receiptIdRaw, 10);
+    if (!(receiptId > 0) && !(purchaseIdIn > 0)) {
+      throw new BadRequestError("purchase_id or receipt_id is required");
+    }
+
+    const receiptSql = `
+      SELECT m.id, m.purchase_id, m.status, m.invoice_no, m.created_at,
+             m.geo_tagged_images, m.documents, m.replacement_material_information,
+             m.quality_information, m.purchase_details_tally,
+             NULLIF(m.quality_information->>'parent_mrid', '') AS parent_mrid,
+             (SELECT parent.id FROM public.material_received_information parent
+              WHERE parent.purchase_id = m.purchase_id
+                AND parent.quality_information->>'child_mrid' = m.id::text
+              LIMIT 1) AS parent_by_child
+      FROM public.material_received_information m`;
+
+    let purchaseId = purchaseIdIn;
+    let receiptRows;
+    if (receiptId > 0) {
+      const { rows } = await pool.query(`${receiptSql} WHERE m.id = $1`, [receiptId]);
+      if (!rows.length) throw new NotFoundError(`Receipt #${receiptId} not found`);
+      receiptRows = rows;
+      purchaseId = Number(rows[0].purchase_id);
+    } else {
+      const { rows } = await pool.query(`${receiptSql} WHERE m.purchase_id = $1 ORDER BY m.id`, [purchaseId]);
+      receiptRows = rows;
+    }
+
+    const { rows: poRows } = await pool.query(
+      `SELECT p.id, p.material, p.accounts_info, v.vendor_name,
+              p.accounts_info->'po_information_from_tally'->>'orderno' AS po_order_no
+       FROM public.purchases p
+       LEFT JOIN public.vendors_data v ON v.id = p.vendor_id
+       WHERE p.id = $1`,
+      [purchaseId]
+    );
+    const po = poRows[0];
+    if (!po) throw new NotFoundError(`Purchase order #${purchaseId} not found`);
+
+    const poStages = collectPoDocuments(po);
+    const receipts = receiptRows.map((row) => {
+      const isReplacement = row.status === "Replacement";
+      const parentId = row.parent_mrid || row.parent_by_child;
+      const stages = collectReceiptDocuments(row);
+      return {
+        id: Number(row.id),
+        status: row.status,
+        invoice_no: row.invoice_no,
+        created_at: row.created_at,
+        is_replacement: isReplacement,
+        parent_id: parentId ? Number(parentId) : null,
+        stages,
+        document_count: countDocuments(stages),
+      };
+    });
+
+    return {
+      purchase: {
+        id: Number(po.id),
+        vendor_name: po.vendor_name,
+        material: po.material,
+        po_order_no: po.po_order_no,
+        stages: poStages,
+        document_count: countDocuments(poStages),
+      },
+      receipts,
+      scope: receiptId > 0 ? "receipt" : "purchase",
+      total_documents:
+        countDocuments(poStages) + receipts.reduce((sum, r) => sum + r.document_count, 0),
+    };
   }
 }
 
