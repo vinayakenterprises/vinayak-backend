@@ -9693,6 +9693,115 @@ class O2dService {
       throw error;
     }
   }
+
+  async getCreditDebitNotesSummary({ startDate, endDate, page = 1, pageSize = 25 }) {
+    const offset = (page - 1) * pageSize;
+
+    const query = `
+    WITH params AS (
+      SELECT
+        $1::date AS start_date,
+        $2::date AS end_date
+    ),
+    cn_dn AS (
+      SELECT
+        so.id,
+        COALESCE(so.client_name, 'Unknown') AS client_name,
+        so.rate,
+        so.quantity_mt,
+        so.rod_size,
+        so.delivery_date,
+        so.sales_person_name,
+        so.delivery_and_weight->'cn_dn_details_from_tally'->>'document_type'            AS doc_type,
+        so.delivery_and_weight->'cn_dn_details_from_tally'->>'credit_debit_note_number' AS note_number,
+        so.delivery_and_weight->'cn_dn_details_from_tally'->>'original_invoice_number'  AS original_invoice_number,
+        COALESCE(
+          NULLIF(so.delivery_and_weight->'cn_dn_details_from_tally'->>'credit_debit_note_quantity', '')::numeric,
+          0
+        ) AS note_qty,
+        COALESCE(
+          NULLIF(so.delivery_and_weight->'cn_dn_details_from_tally'->>'credit_debit_note_amount', '')::numeric,
+          0
+        ) AS note_amount,
+        so.delivery_and_weight->>'settlement'                                           AS settlement,
+        NULLIF(so.delivery_and_weight->>'weight_difference_in_kg', '')::numeric         AS weight_difference_in_kg,
+        so.delivery_and_weight->>'cn_dn_document_url'                                   AS cn_dn_document_url,
+        (so.delivery_and_weight->>'cn_or_dn_issue_timestamp')::timestamptz              AS issued_at
+      FROM public.sales_orders so
+      CROSS JOIN params p
+      WHERE NULLIF(so.delivery_and_weight->>'cn_or_dn_issue_timestamp', '') IS NOT NULL
+        AND NULLIF(so.delivery_and_weight->>'cn_or_dn_issue_timestamp', '')::timestamptz
+            >= (p.start_date::timestamp AT TIME ZONE 'Asia/Kolkata')
+        AND NULLIF(so.delivery_and_weight->>'cn_or_dn_issue_timestamp', '')::timestamptz
+            <  (((p.end_date + 1)::timestamp) AT TIME ZONE 'Asia/Kolkata')
+    ),
+    grouped AS (
+      SELECT
+        client_name,
+        COUNT(DISTINCT id) AS total_orders,
+        COUNT(*) FILTER (WHERE doc_type = 'Credit Note')                    AS cn_count,
+        COALESCE(SUM(note_qty) FILTER (WHERE doc_type = 'Credit Note'), 0)  AS cn_total_qty,
+        COUNT(*) FILTER (WHERE doc_type = 'Debit Note')                     AS dn_count,
+        COALESCE(SUM(note_qty) FILTER (WHERE doc_type = 'Debit Note'), 0)   AS dn_total_qty,
+        ROUND(AVG(rate), 2) AS avg_rate,
+        jsonb_agg(
+          jsonb_build_object(
+            'order_id',                id,
+            'document_type',           doc_type,
+            'note_number',             note_number,
+            'original_invoice_number', original_invoice_number,
+            'note_qty',                note_qty,
+            'note_amount',             note_amount,
+            'rate',                    rate,
+            'quantity_mt',             quantity_mt,
+            'rod_size',                rod_size,
+            'delivery_date',           delivery_date,
+            'sales_person_name',       sales_person_name,
+            'settlement',              settlement,
+            'weight_difference_in_kg', weight_difference_in_kg,
+            'cn_dn_document_url',      cn_dn_document_url,
+            'issued_at',               issued_at
+          )
+          ORDER BY issued_at DESC
+        ) AS orders
+      FROM cn_dn
+      GROUP BY client_name
+    )
+    SELECT t.total, g.*
+    FROM (SELECT COUNT(*)::int AS total FROM grouped) t
+    LEFT JOIN LATERAL (
+      SELECT * FROM grouped
+      ORDER BY client_name
+      LIMIT $3 OFFSET $4
+    ) g ON true;
+  `;
+
+    try {
+      const { rows: dbRows } = await pool.query(query, [startDate, endDate, pageSize, offset]);
+
+      // Always returns at least one row (it carries `total`), so a page past the
+      // end still reports the correct total. Rows without a client_name are padding.
+      const total = dbRows.length ? dbRows[0].total : 0;
+
+      const rows = dbRows
+        .filter((r) => r.client_name !== null)
+        .map((r) => ({
+          clientName: r.client_name,
+          totalOrders: Number(r.total_orders),
+          cnCount: Number(r.cn_count),
+          cnTotalQty: Number(r.cn_total_qty),
+          dnCount: Number(r.dn_count),
+          dnTotalQty: Number(r.dn_total_qty),
+          avgRate: r.avg_rate === null ? null : Number(r.avg_rate),
+          orders: r.orders,
+        }));
+
+      return { rows, total };
+    } catch (error) {
+      console.error("Error fetching credit/debit notes summary:", error);
+      throw error;
+    }
+  }
 }
 
 export default new O2dService();

@@ -2215,8 +2215,12 @@ class O2dController {
       const includeMissingDocuments =
         String(req.query.includeMissingDocuments || "").toLowerCase() === "true";
       let userId = req.user?.id || null;
-      const role = String(req.user?.role || "").trim().toLowerCase();
-      const department = String(req.user?.department || "").trim().toLowerCase();
+      const role = String(req.user?.role || "")
+        .trim()
+        .toLowerCase();
+      const department = String(req.user?.department || "")
+        .trim()
+        .toLowerCase();
       const isAccountsSaleOrderExecutive =
         role === "sale order executive" && department === "accounts";
       const canViewAllInvoiceExecutiveTasks =
@@ -3311,6 +3315,85 @@ class O2dController {
       return res.status(200).json({
         status: "success",
         message: "Sales orders fetched successfully",
+        data: rows,
+        pagination: {
+          page,
+          pageSize,
+          total,
+          totalPages,
+          hasNextPage: page < totalPages,
+          hasPrevPage: page > 1,
+        },
+      });
+    } catch (error) {
+      next(error);
+    }
+  };
+
+  getCreditDebitNotesSummary = async (req, res, next) => {
+    try {
+      const DEFAULT_PAGE_SIZE = 25;
+      const MIN_PAGE_SIZE = 25;
+      const MAX_PAGE_SIZE = 100;
+
+      const isValidDate = (s) =>
+        typeof s === "string" &&
+        /^\d{4}-\d{2}-\d{2}$/.test(s) &&
+        !Number.isNaN(Date.parse(s)) &&
+        new Date(s).toISOString().slice(0, 10) === s; // rejects things like 2026-02-31
+
+      const { startDate, endDate } = req.query;
+
+      if (!startDate || !endDate) {
+        return res.status(400).json({
+          status: "error",
+          message: "startDate and endDate are required",
+        });
+      }
+
+      if (!isValidDate(startDate) || !isValidDate(endDate)) {
+        return res.status(400).json({
+          status: "error",
+          message: "startDate and endDate must be valid dates in YYYY-MM-DD format",
+        });
+      }
+
+      if (startDate > endDate) {
+        return res.status(400).json({
+          status: "error",
+          message: "startDate cannot be after endDate",
+        });
+      }
+
+      const page = req.query.page === undefined ? 1 : Number(req.query.page);
+      const pageSize =
+        req.query.pageSize === undefined ? DEFAULT_PAGE_SIZE : Number(req.query.pageSize);
+
+      if (!Number.isInteger(page) || page < 1) {
+        return res.status(400).json({
+          status: "error",
+          message: "page must be a positive integer",
+        });
+      }
+
+      if (!Number.isInteger(pageSize) || pageSize < MIN_PAGE_SIZE || pageSize > MAX_PAGE_SIZE) {
+        return res.status(400).json({
+          status: "error",
+          message: `pageSize must be an integer between ${MIN_PAGE_SIZE} and ${MAX_PAGE_SIZE}`,
+        });
+      }
+
+      const { rows, total } = await o2dService.getCreditDebitNotesSummary({
+        startDate,
+        endDate,
+        page,
+        pageSize,
+      });
+      const totalPages = Math.ceil(total / pageSize);
+
+      return res.status(200).json({
+        status: "success",
+        message: "Credit/Debit notes fetched successfully",
         data: rows,
         pagination: {
           page,
