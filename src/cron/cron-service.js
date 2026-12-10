@@ -402,7 +402,9 @@ export const initCronJobs = () => {
 
   // End of Day (18:00 IST) Pending Work Report Email to EA and Admin
   cron.schedule(
-    "0 18 * * *",
+    // "0 18 * * *",
+    "30 17 * * *",
+
     async () => {
       console.log("CRON: Triggering 6:00 PM End of Day Pending Work Report...");
 
