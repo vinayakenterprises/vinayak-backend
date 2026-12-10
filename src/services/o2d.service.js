@@ -2589,7 +2589,7 @@ class O2dService {
               balance,
               invoice_url
           ) 
-          SELECT $1, $2, $3, $4, 0, $5
+          SELECT $1, $2, $3::text, $4, 0, $5
           WHERE NULLIF(BTRIM($3::text), '') IS NULL
             OR NOT EXISTS (
               SELECT 1
@@ -7529,7 +7529,7 @@ class O2dService {
                   balance,
                   invoice_url
                 )
-                SELECT $1, $2, $3, $4, $5, $6
+                SELECT $1, $2, $3::text, $4, $5, $6
                 WHERE NULLIF(BTRIM($3::text), '') IS NULL
                   OR NOT EXISTS (
                     SELECT 1
