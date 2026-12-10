@@ -568,7 +568,7 @@ class O2dService {
       let whereCondition = "WHERE c.sales_person = $1 or c.crm = $1";
       let inputArray = [userId];
 
-      if (userId === 15 || userId === 9 || userId === 16 || userId === 17) {
+      if (userId === 15 || userId === 9 || userId === 16 || userId === 17 || userId === 2) {
         whereCondition = "";
         inputArray = [];
       }
