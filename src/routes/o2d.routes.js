@@ -476,4 +476,6 @@ router.post("/save-crm-kpi-monthly-values", authMiddleware, o2dController.saveCr
 router.get("/sales-orders-summary", o2dController.getSalesOrdersSummary);
 router.use("/hidden-rows", hiddenRowsRoutes);
 
+router.get("/credit-debit-notes-summary", authMiddleware, o2dController.getCreditDebitNotesSummary);
+
 export default router;
