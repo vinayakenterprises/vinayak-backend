@@ -99,11 +99,11 @@ router.post(
   purchaseController.addMaterialReceiptPayment
 );
 
-// Purchase Summary: mark a receipt collected, or undo a manual collection
+// Purchase Summary: mark a receipt paid, or undo a manual paid mark
 router.post(
-  "/material-receipts/:id/collection",
+  "/material-receipts/:id/paid",
   authMiddleware,
-  purchaseController.setMaterialReceiptCollection
+  purchaseController.setMaterialReceiptPaid
 );
 
 router.post(

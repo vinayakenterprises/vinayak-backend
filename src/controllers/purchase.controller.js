@@ -634,16 +634,16 @@ class PurchaseController {
         Math.max(1, parseInt(req.body.pageSize || req.query.pageSize, 10) || 10)
       );
       const search = (req.body.search || req.query.search || "").trim();
-      // Tab: collected receipts, else uncollected (default)
-      const collectedFlag = req.body.collected ?? req.query.collected;
-      const collected = collectedFlag === true || collectedFlag === "true";
+      // Tab: paid receipts, else unpaid (default)
+      const paidFlag = req.body.paid ?? req.query.paid;
+      const paid = paidFlag === true || paidFlag === "true";
 
       const { rows, totalItems, tabCounts, summary } =
         await purchaseService.getQualityOkayMaterialReceipts({
           page,
           pageSize,
           search,
-          collected,
+          paid,
         });
 
       return res.status(HTTP_STATUS.OK).json({
@@ -751,7 +751,7 @@ class PurchaseController {
     }
   };
 
-  setMaterialReceiptCollection = async (req, res, next) => {
+  setMaterialReceiptPaid = async (req, res, next) => {
     try {
       const id = parseInt(req.params.id, 10);
       if (!Number.isSafeInteger(id) || id <= 0) {
@@ -760,22 +760,22 @@ class PurchaseController {
           message: "Valid material receipt ID is required.",
         });
       }
-      const { collected } = req.body;
-      if (typeof collected !== "boolean") {
+      const { paid } = req.body;
+      if (typeof paid !== "boolean") {
         return res.status(HTTP_STATUS.BAD_REQUEST).json({
           status: "error",
-          message: "collected must be true or false.",
+          message: "paid must be true or false.",
         });
       }
-      const data = await purchaseService.setMaterialReceiptCollection({
+      const data = await purchaseService.setMaterialReceiptPaid({
         id,
-        collected,
+        paid,
         remarks: req.body.remarks,
         user: req.user,
       });
       return res.status(HTTP_STATUS.OK).json({
         status: "success",
-        message: collected ? `MR #${id} marked collected` : `MR #${id} moved back to Uncollected`,
+        message: paid ? `MR #${id} marked paid` : `MR #${id} moved back to Unpaid`,
         data,
       });
     } catch (err) {

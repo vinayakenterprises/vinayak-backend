@@ -130,7 +130,7 @@ class Filters {
   }
 }
 
-const addCommonFilters = (filters, { search, vendor_id: vendorId, from, to }, { dateColumn, searchColumns }) => {
+const addCommonFilters = (filters, { search, vendor_id: vendorId, purity, from, to }, { dateColumn, searchColumns }) => {
   const term = typeof search === "string" ? search.trim() : "";
   if (term) {
     filters.params.push(`%${term}%`);
@@ -139,6 +139,8 @@ const addCommonFilters = (filters, { search, vendor_id: vendorId, from, to }, { 
   }
   const vendor = Number.parseInt(vendorId, 10);
   if (Number.isSafeInteger(vendor) && vendor > 0) filters.add("p.vendor_id = :v", vendor);
+  // Purity is stored as text on the PO: exact match on the trimmed value
+  if (typeof purity === "string" && purity.trim()) filters.add("trim(p.purity) = :v", purity.trim());
   if (isIsoDate(from)) filters.add(`${istDate(dateColumn)} >= :v::date`, from);
   if (isIsoDate(to)) filters.add(`${istDate(dateColumn)} <= :v::date`, to);
 };
@@ -216,7 +218,12 @@ class PurchaseAdminService {
            COALESCE((SELECT json_agg(DISTINCT p.purchased_by) FROM purchases p
              WHERE NULLIF(trim(p.purchased_by), '') IS NOT NULL), '[]') AS buyers,
            COALESCE((SELECT json_agg(DISTINCT trim(p.material)) FROM purchases p
-             WHERE NULLIF(trim(p.material), '') IS NOT NULL), '[]') AS materials`
+             WHERE NULLIF(trim(p.material), '') IS NOT NULL), '[]') AS materials,
+           -- Distinct purities, lowest first (numeric values before any non-numeric text)
+           COALESCE((SELECT json_agg(x.purity ORDER BY x.num NULLS LAST, x.purity)
+             FROM (SELECT DISTINCT trim(p.purity) AS purity,
+                     CASE WHEN trim(p.purity) ~ '^[0-9]+(\\.[0-9]+)?$' THEN trim(p.purity)::numeric END AS num
+                   FROM purchases p WHERE NULLIF(trim(p.purity), '') IS NOT NULL) x), '[]') AS purities`
       ),
       // Same rules as open_pending_mt, split by material: the rows add up to the card's total
       pool.query(

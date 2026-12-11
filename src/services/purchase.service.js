@@ -87,16 +87,16 @@ const PAYMENT_BALANCE_ADJUSTMENTS = `(
   - ${PAYMENT_TOTAL_PAID}
 )`;
 
-// ---------- Purchase Summary: collected / uncollected ----------
+// ---------- Purchase Summary: paid / unpaid ----------
 // Balance of a receipt; NULL until Tally sends the invoice amount
 const PAYMENT_BALANCE = `(${PAYMENT_TALLY_AMOUNT} + ${PAYMENT_BALANCE_ADJUSTMENTS})`;
 // Balance is known and nothing is left to pay (overpaid counts too)
 const BALANCE_CLEARED = `COALESCE(ROUND(${PAYMENT_BALANCE}, 2) <= 0, false)`;
-// Marked collected by hand (an automatic stamp has auto = true)
-const MANUALLY_COLLECTED = `(mr.collection_info IS NOT NULL AND mr.collection_info->>'auto' IS DISTINCT FROM 'true')`;
-// Collected = marked by hand, or the balance is cleared. Decided from the data, so a balance
+// Marked paid by hand (an automatic stamp has auto = true)
+const MANUALLY_PAID = `(mr.paid_info IS NOT NULL AND mr.paid_info->>'auto' IS DISTINCT FROM 'true')`;
+// Paid = marked by hand, or the balance is cleared. Decided from the data, so a balance
 // that reaches 0 by any route (payment, TDS, CN/DN or invoice amount from Tally) counts
-const IS_COLLECTED = `(${MANUALLY_COLLECTED} OR ${BALANCE_CLEARED})`;
+const IS_PAID = `(${MANUALLY_PAID} OR ${BALANCE_CLEARED})`;
 
 // Planned receive date of a consignment: the date on the PO, else the row's planned date (IST)
 const RECEIVE_PLANNED_DATE = `COALESCE(p.material_receive_date, ${istDate("m.material_received_planned_date")})`;
@@ -1789,7 +1789,7 @@ class PurchaseService {
     }
   };
 
-  getQualityOkayMaterialReceipts = async ({ page = 1, pageSize = 10, search = "", collected = false }) => {
+  getQualityOkayMaterialReceipts = async ({ page = 1, pageSize = 10, search = "", paid = false }) => {
     try {
       const offset = (page - 1) * pageSize;
       const queryParams = [];
@@ -1818,8 +1818,8 @@ class PurchaseService {
       // Both tab badges (search applies, tab does not)
       const countQuery = `
       SELECT
-        COUNT(*) FILTER (WHERE ${IS_COLLECTED}) AS collected,
-        COUNT(*) FILTER (WHERE NOT ${IS_COLLECTED}) AS uncollected
+        COUNT(*) FILTER (WHERE ${IS_PAID}) AS paid,
+        COUNT(*) FILTER (WHERE NOT ${IS_PAID}) AS unpaid
       FROM public.material_received_information mr
       LEFT JOIN public.purchases p ON mr.purchase_id = p.id
       LEFT JOIN public.vendors_data v ON p.vendor_id = v.id
@@ -1827,14 +1827,14 @@ class PurchaseService {
     `;
       const countResult = await pool.query(countQuery, queryParams);
       const tabCounts = {
-        collected: parseInt(countResult.rows[0]?.collected || 0, 10),
-        uncollected: parseInt(countResult.rows[0]?.uncollected || 0, 10),
+        paid: parseInt(countResult.rows[0]?.paid || 0, 10),
+        unpaid: parseInt(countResult.rows[0]?.unpaid || 0, 10),
       };
-      const totalItems = collected ? tabCounts.collected : tabCounts.uncollected;
+      const totalItems = paid ? tabCounts.paid : tabCounts.unpaid;
 
       // The list and the cards cover the selected tab only
       whereClause += `
-        AND ${collected ? "" : "NOT "}${IS_COLLECTED}
+        AND ${paid ? "" : "NOT "}${IS_PAID}
       `;
 
       const dataQuery = `
@@ -1849,14 +1849,14 @@ class PurchaseService {
         COALESCE(mr.payment_history, '[]'::jsonb) AS payment_history,
         NULLIF(mr.quality_information->>'status_updated_at', '')::timestamptz AS quality_status_updated_at,
         ROUND(${PAYMENT_BALANCE}, 2) AS balance,
-        ${IS_COLLECTED} AS is_collected,
-        (${IS_COLLECTED} AND NOT ${MANUALLY_COLLECTED}) AS collected_auto
+        ${IS_PAID} AS is_paid,
+        (${IS_PAID} AND NOT ${MANUALLY_PAID}) AS paid_auto
       FROM public.material_received_information mr
       LEFT JOIN public.purchases p ON mr.purchase_id = p.id
       LEFT JOIN public.vendors_data v ON p.vendor_id = v.id
       ${whereClause}
       ORDER BY
-        ${collected ? "NULLIF(mr.collection_info->>'collected_at', '')::timestamptz DESC NULLS LAST," : ""}
+        ${paid ? "NULLIF(mr.paid_info->>'paid_marked_at', '')::timestamptz DESC NULLS LAST," : ""}
         COALESCE(
           NULLIF(mr.quality_information->>'status_updated_at', '')::timestamptz,
           mr.created_at
@@ -1904,34 +1904,34 @@ class PurchaseService {
   };
 
   /**
-   * After a payment or TDS change: stamp an automatic collection when the balance reaches 0, and
-   * drop an automatic stamp when it no longer is. A manual collection is left as it is.
+   * After a payment or TDS change: stamp an automatic paid record when the balance reaches 0, and
+   * drop an automatic stamp when it no longer is. A manual paid mark is left as it is.
    */
-  syncAutoCollection = async (client, id, user) => {
+  syncAutoPaid = async (client, id, user) => {
     const stamp = {
       auto: true,
-      collected_at: new Date().toISOString(),
-      collected_by: user?.id ?? null,
-      collected_by_name: user?.username ?? null,
-      balance_at_collection: 0,
+      paid_marked_at: new Date().toISOString(),
+      paid_marked_by: user?.id ?? null,
+      paid_marked_by_name: user?.username ?? null,
+      balance_when_paid: 0,
       remarks: null,
     };
     const { rows } = await client.query(
       `UPDATE public.material_received_information mr
-       SET collection_info = CASE
-         WHEN ${BALANCE_CLEARED} THEN COALESCE(mr.collection_info, $2::jsonb)
-         WHEN mr.collection_info->>'auto' = 'true' THEN NULL
-         ELSE mr.collection_info
+       SET paid_info = CASE
+         WHEN ${BALANCE_CLEARED} THEN COALESCE(mr.paid_info, $2::jsonb)
+         WHEN mr.paid_info->>'auto' = 'true' THEN NULL
+         ELSE mr.paid_info
        END
        WHERE mr.id = $1
-       RETURNING mr.*, ROUND(${PAYMENT_BALANCE}, 2) AS balance, ${IS_COLLECTED} AS is_collected`,
+       RETURNING mr.*, ROUND(${PAYMENT_BALANCE}, 2) AS balance, ${IS_PAID} AS is_paid`,
       [id, JSON.stringify(stamp)]
     );
     return rows[0] || null;
   };
 
-  /** Runs one change to a receipt, then syncAutoCollection, in one transaction */
-  updateReceiptAndSyncCollection = async (id, user, sql, params) => {
+  /** Runs one change to a receipt, then syncAutoPaid, in one transaction */
+  updateReceiptAndSyncPaid = async (id, user, sql, params) => {
     const client = await pool.connect();
     try {
       await client.query("BEGIN");
@@ -1940,7 +1940,7 @@ class PurchaseService {
         await client.query("ROLLBACK");
         return null;
       }
-      const row = await this.syncAutoCollection(client, id, user);
+      const row = await this.syncAutoPaid(client, id, user);
       await client.query("COMMIT");
       return row;
     } catch (err) {
@@ -1953,7 +1953,7 @@ class PurchaseService {
 
   updateMaterialReceiptTds = async ({ id, tds, user }) => {
     try {
-      return await this.updateReceiptAndSyncCollection(
+      return await this.updateReceiptAndSyncPaid(
         id,
         user,
         `UPDATE public.material_received_information SET tds = $1 WHERE id = $2`,
@@ -1967,7 +1967,7 @@ class PurchaseService {
 
   addMaterialReceiptPayment = async ({ id, paymentEntry, user }) => {
     try {
-      return await this.updateReceiptAndSyncCollection(
+      return await this.updateReceiptAndSyncPaid(
         id,
         user,
         `UPDATE public.material_received_information
@@ -1982,11 +1982,11 @@ class PurchaseService {
   };
 
   /**
-   * Mark a quality-approved receipt collected (or undo a manual collection).
-   * Remarks are required while a balance is left; a receipt whose balance is 0 is collected
+   * Mark a quality-approved receipt paid (or undo a manual paid mark).
+   * Remarks are required while a balance is left; a receipt whose balance is 0 is paid
    * automatically, so it cannot be undone.
    */
-  setMaterialReceiptCollection = async ({ id, collected, remarks, user }) => {
+  setMaterialReceiptPaid = async ({ id, paid, remarks, user }) => {
     const note = typeof remarks === "string" ? remarks.trim() : "";
     const client = await pool.connect();
     try {
@@ -1995,7 +1995,7 @@ class PurchaseService {
         `SELECT mr.id, mr.quality_information->>'status' AS quality_status,
                 ROUND(${PAYMENT_BALANCE}, 2) AS balance,
                 ${BALANCE_CLEARED} AS balance_cleared,
-                ${IS_COLLECTED} AS is_collected
+                ${IS_PAID} AS is_paid
          FROM public.material_received_information mr
          WHERE mr.id = $1
          FOR UPDATE`,
@@ -2007,46 +2007,46 @@ class PurchaseService {
         throw new BadRequestError(`MR #${id} has not passed quality, so it is not in Purchase Summary`);
       }
 
-      let collectionInfo = null;
-      if (collected) {
-        if (receipt.is_collected) throw new BadRequestError(`MR #${id} is already collected`);
+      let paidInfo = null;
+      if (paid) {
+        if (receipt.is_paid) throw new BadRequestError(`MR #${id} is already marked paid`);
         const balance = receipt.balance === null ? null : Number(receipt.balance);
         if (!note) {
           throw new BadRequestError(
             balance === null
-              ? `Tally has not sent the invoice value for MR #${id} yet: remarks are required to mark it collected`
-              : `MR #${id} still has a balance of ₹${balance.toFixed(2)}: remarks are required to mark it collected`
+              ? `Tally has not sent the invoice value for MR #${id} yet: remarks are required to mark it paid`
+              : `MR #${id} still has a balance of ₹${balance.toFixed(2)}: remarks are required to mark it paid`
           );
         }
-        collectionInfo = {
+        paidInfo = {
           auto: false,
-          collected_at: new Date().toISOString(),
-          collected_by: user?.id ?? null,
-          collected_by_name: user?.username ?? null,
-          balance_at_collection: balance,
+          paid_marked_at: new Date().toISOString(),
+          paid_marked_by: user?.id ?? null,
+          paid_marked_by_name: user?.username ?? null,
+          balance_when_paid: balance,
           remarks: note,
         };
       } else {
-        if (!receipt.is_collected) throw new BadRequestError(`MR #${id} is not collected`);
+        if (!receipt.is_paid) throw new BadRequestError(`MR #${id} is not marked paid`);
         if (receipt.balance_cleared) {
           throw new BadRequestError(
-            `MR #${id} has a balance of ₹0, so it is collected automatically and cannot be moved back`
+            `MR #${id} has a balance of ₹0, so it is marked paid automatically and cannot be moved back`
           );
         }
       }
 
       const updated = await client.query(
         `UPDATE public.material_received_information
-         SET collection_info = $1::jsonb
+         SET paid_info = $1::jsonb
          WHERE id = $2
-         RETURNING id, collection_info`,
-        [collectionInfo ? JSON.stringify(collectionInfo) : null, id]
+         RETURNING id, paid_info`,
+        [paidInfo ? JSON.stringify(paidInfo) : null, id]
       );
       await client.query("COMMIT");
       return updated.rows[0];
     } catch (err) {
       await client.query("ROLLBACK");
-      console.error("Error in setMaterialReceiptCollection service:", err.message);
+      console.error("Error in setMaterialReceiptPaid service:", err.message);
       throw err;
     } finally {
       client.release();
