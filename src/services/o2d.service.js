@@ -3576,9 +3576,10 @@ class O2dService {
             so.created_at,
             osr.invoice_no,
             osr.invoice_date::date::text AS invoice_date,
-            (osr.invoice_date::date + 11)::text AS planned_payment_date,
-            (date_trunc('week', osr.invoice_date::date + 11))::date::text AS bucket_week_start,
-            (date_trunc('week', osr.invoice_date::date + 11) + INTERVAL '6 days')::date::text AS bucket_week_end,
+            d.dispatch_date::text AS actual_dispatch_date,
+            (d.dispatch_date + 11)::text AS planned_payment_date,
+            (date_trunc('week', d.dispatch_date + 11))::date::text AS bucket_week_start,
+            (date_trunc('week', d.dispatch_date + 11) + INTERVAL '6 days')::date::text AS bucket_week_end,
             osr.balance AS pending_balance,
             osr.is_collected,
             so.payment_status->>'payment_done_at' AS payment_done_at,
@@ -3588,17 +3589,27 @@ class O2dService {
             ON so.invoice_and_dispatch->'invoices' @> jsonb_build_array(
               jsonb_build_object('invoice', osr.invoice_no)
             )
+          CROSS JOIN LATERAL (
+            SELECT
+              CASE
+                WHEN NULLIF(BTRIM(so.invoice_and_dispatch->>'actual_dispatch_date'), '') IS NULL
+                  THEN NULL
+                WHEN LENGTH(BTRIM(so.invoice_and_dispatch->>'actual_dispatch_date')) <= 10
+                  THEN (so.invoice_and_dispatch->>'actual_dispatch_date')::date
+                ELSE ((so.invoice_and_dispatch->>'actual_dispatch_date')::timestamp
+                       AT TIME ZONE 'UTC' AT TIME ZONE 'Asia/Kolkata')::date
+              END AS dispatch_date
+          ) d
           WHERE osr.is_deleted = false
-            AND osr.is_deleted = false
-            AND osr.invoice_date IS NOT NULL
+            AND d.dispatch_date IS NOT NULL
             AND LOWER(BTRIM(COALESCE(so.rod_size, ''))) <> 'dross'
             AND COALESCE(BTRIM(so.dispatch_info->>'dispatch_type'), '') <> 'Order Cancel'
             AND (
-              ((osr.invoice_date::date + 11) BETWEEN $1::date AND $2::date)
+              ((d.dispatch_date + 11) BETWEEN $1::date AND $2::date)
               OR
               (
                 $3::boolean = true
-                AND (osr.invoice_date::date + 11) < $1::date
+                AND (d.dispatch_date + 11) < $1::date
                 AND NULLIF(BTRIM(so.payment_status->>'payment_done_at'), '') IS NULL
                 AND COALESCE(BTRIM(so.payment_status->>'payment_status'), '') <> 'true'
               )
@@ -3626,6 +3637,7 @@ class O2dService {
           planned_payment_date: week || row.planned_payment_date,
           payment_done_at: row.payment_done_at || null,
           payment_status: row.payment_status ?? row.is_collected,
+          actual_dispatch_date: row.actual_dispatch_date || null,
           ...(originalPlanDate && {
             is_carry_forward: true,
             original_plan_date: originalPlanDate,
@@ -8644,18 +8656,32 @@ class O2dService {
           so.*,
           osr.invoice_no,
           osr.invoice_date::date AS invoice_date,
-          (osr.invoice_date::date + 11)::text AS planned_payment_date,
+          d.dispatch_date::text AS actual_dispatch_date,
+          (d.dispatch_date + 11)::text AS planned_payment_date,
           osr.balance AS pending_balance,
           osr.is_collected
         FROM public.overdue_summary_report osr
         INNER JOIN public.sales_orders so
           ON osr.sale_order_id = so.id
+        CROSS JOIN LATERAL (
+          SELECT
+            CASE
+              WHEN NULLIF(BTRIM(so.invoice_and_dispatch->>'actual_dispatch_date'), '') IS NULL
+                THEN NULL
+              WHEN LENGTH(BTRIM(so.invoice_and_dispatch->>'actual_dispatch_date')) <= 10
+                THEN (so.invoice_and_dispatch->>'actual_dispatch_date')::date
+              ELSE ((so.invoice_and_dispatch->>'actual_dispatch_date')::timestamp
+                     AT TIME ZONE 'UTC' AT TIME ZONE 'Asia/Kolkata')::date
+            END AS dispatch_date
+        ) d
         WHERE osr.is_collected = false
           AND osr.is_deleted = false
           AND osr.invoice_no IS NOT NULL
           AND BTRIM(osr.invoice_no::text) <> ''
-          AND osr.invoice_date IS NOT NULL
-          AND (osr.invoice_date::date + 11) <= (NOW() AT TIME ZONE 'Asia/Kolkata')::date
+          AND d.dispatch_date IS NOT NULL
+          AND (d.dispatch_date + 11) <= (NOW() AT TIME ZONE 'Asia/Kolkata')::date
+          AND NULLIF(BTRIM(so.payment_status->>'payment_done_at'), '') IS NULL
+          AND COALESCE(BTRIM(so.payment_status->>'payment_status'), '') <> 'true'
           AND LOWER(BTRIM(COALESCE(so.dispatch_type, ''))) <> 'advance'
           AND LOWER(BTRIM(COALESCE(so.rod_size, ''))) <> 'dross'
           AND COALESCE(BTRIM(so.dispatch_info->>'dispatch_type'), '') <> 'Order Cancel'
