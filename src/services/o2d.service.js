@@ -3588,7 +3588,7 @@ class O2dService {
             ON so.invoice_and_dispatch->'invoices' @> jsonb_build_array(
               jsonb_build_object('invoice', osr.invoice_no)
             )
-          WHERE (osr.is_collected = false OR $3::boolean = false)
+          WHERE osr.is_deleted = false
             AND osr.is_deleted = false
             AND osr.invoice_date IS NOT NULL
             AND LOWER(BTRIM(COALESCE(so.rod_size, ''))) <> 'dross'
