@@ -42,6 +42,14 @@ export const initSocket = (httpServer) => {
   return io;
 };
 
+// Sends an event to every connected client. Sockets are not authenticated,
+// so only send IDs here (never amounts or client details).
+export const broadcast = (event, data) => {
+  if (io) {
+    io.emit(event, data);
+  }
+};
+
 export const emitToUser = (userId, event, data) => {
   const socketId = userSockets[String(userId)];
   if (io && socketId) {

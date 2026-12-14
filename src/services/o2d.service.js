@@ -1,7 +1,7 @@
 import pool from "../config/database.js";
 import config from "../config/env.js";
 import { HTTP_STATUS, ORDER_STAGES } from "../utils/constants.js";
-import { emitToUser } from "../utils/socket.js";
+import { broadcast, emitToUser } from "../utils/socket.js";
 import { createNotification } from "./notification.service.js";
 import errorLogsService from "./errorLogs.service.js";
 import { sendMail } from "./mail.service.js";
@@ -28,6 +28,71 @@ import {
 } from "../utils/helpers/helper-functions.js";
 import uploadFileToS3 from "../utils/helpers/uploadSOToS3.js";
 import { ALL_ORDERS_CTE, HISTORICAL_JSON } from "../utils/performance-dashboard-helper.js";
+
+// Turns an amount from Tally ("1,23,456.00", 123456 or "123456") into a number.
+// Returns null when the value is empty or not a number.
+const parseAmount = (value) => {
+  if (value === undefined || value === null || String(value).trim() === "") {
+    return null;
+  }
+  const amount = Number(String(value).replace(/,/g, "").trim());
+  return Number.isFinite(amount) ? amount : null;
+};
+
+// ---------------------------------------------------------------------------
+// O2D payment planned date / due date (sales orders only; not used by Purchase)
+//
+//   due date = invoice date + 11 calendar days + days the complaint was open
+//   (Sundays and holidays count.)
+//   e.g. invoice 23 Nov, complaint opened 24 Nov and closed 26 Nov (2 days)
+//        -> 23 Nov + 11 + 2 = 6 Dec
+//   No complaint: invoice date + 11.
+//   Several complaints: open days = earliest opened date to latest closed date.
+//   A complaint still open: no due date yet (NULL); the order is hidden from
+//   the Overdue Summary until the complaint is closed.
+//   Dates are compared as IST calendar dates; complaint_closed_at is stored in UTC.
+//
+// The frontend has the same rule in getPaymentPlannedDate (utils/helper-functions.js).
+// ---------------------------------------------------------------------------
+const PAYMENT_TAT_DAYS = 11;
+
+// SQL: UTC timestamp column -> IST calendar date
+const istDateSql = (columnSql) => `((${columnSql})::timestamptz AT TIME ZONE 'Asia/Kolkata')::date`;
+
+// SQL for the invoice date stored by Tally on a sales order (date or timestamp -> IST date)
+const SO_INVOICE_DATE_SQL = (soAlias = "so") => `(
+  CASE
+    WHEN NULLIF(BTRIM(${soAlias}.invoice_and_dispatch->>'actual_dispatch_date'), '') IS NULL THEN NULL
+    WHEN LENGTH(BTRIM(${soAlias}.invoice_and_dispatch->>'actual_dispatch_date')) <= 10
+      THEN (${soAlias}.invoice_and_dispatch->>'actual_dispatch_date')::date
+    ELSE ((${soAlias}.invoice_and_dispatch->>'actual_dispatch_date')::timestamp AT TIME ZONE 'UTC' AT TIME ZONE 'Asia/Kolkata')::date
+  END
+)`;
+
+/**
+ * SQL expression (type date) for the payment planned date / due date of one order.
+ * @param {string} invoiceDateSql - SQL giving the invoice date (date)
+ * @param {string} saleOrderIdSql - SQL giving the sales order id
+ */
+const paymentPlannedDateSql = (invoiceDateSql, saleOrderIdSql) => `(
+  SELECT CASE
+    WHEN invoice_base.invoice_date IS NULL THEN NULL
+    WHEN complaint_pause.has_open_complaint THEN NULL
+    ELSE invoice_base.invoice_date + ${PAYMENT_TAT_DAYS} + COALESCE(complaint_pause.open_days, 0)
+  END
+  FROM (SELECT (${invoiceDateSql})::date AS invoice_date) invoice_base
+  CROSS JOIN LATERAL (
+    SELECT
+      BOOL_OR(pc.complaint_status IS DISTINCT FROM 'Closed') AS has_open_complaint,
+      GREATEST(
+        0,
+        MAX(${istDateSql("COALESCE(pc.complaint_closed_at, pc.updated_at)")})
+          - MIN(${istDateSql("pc.created_at")})
+      ) AS open_days
+    FROM public.complaint_info pc
+    WHERE pc.sale_order_id = (${saleOrderIdSql})
+  ) complaint_pause
+)`;
 
 const emailDateTimeFormatter = new Intl.DateTimeFormat("en-IN", {
   timeZone: "Asia/Kolkata",
@@ -573,8 +638,6 @@ class O2dService {
         inputArray = [];
       }
 
-      const isMittaluCompany = (process.env.COMPANY_NAME || "").trim() === "Mittalu Pvt Ltd";
-
       const query = `
       SELECT
         c.*,
@@ -596,34 +659,13 @@ class O2dService {
                 'quantity_mt', so.quantity_mt,
                 'expected_delivery_date', so.delivery_date::date,
                 'due_date', (
-                        SELECT MIN(
-                          CASE
-                            WHEN ci.complaint_status = 'Closed' AND ci.updated_at IS NOT NULL
-                              THEN GREATEST(
-                                source_date.base_date + 10,
-                                ci.updated_at::date + 10
-                              )
-                            ELSE source_date.base_date + 10
-                          END
-                        )
+                        -- Payment planned date: invoice date + 11 days + days the complaint was open
+                        SELECT MIN(${paymentPlannedDateSql("osr.invoice_date::date", "osr.sale_order_id")})
                         FROM overdue_summary_report osr
-                        LEFT JOIN complaint_info ci
-                          ON ci.sale_order_id = osr.sale_order_id
-                        CROSS JOIN LATERAL (
-                          SELECT CASE
-                            WHEN ${isMittaluCompany ? "TRUE" : "FALSE"}
-                              THEN NULLIF(so.receiving_details ->> 'completion_timestamp', '')::date
-                            ELSE osr.invoice_date::date
-                          END AS base_date
-                        ) source_date
                         WHERE osr.sale_order_id = so.id
                           AND osr.is_deleted = false
                           AND osr.is_collected = false
-                          AND source_date.base_date IS NOT NULL
-                          AND (
-                            ci.sale_order_id IS NULL
-                            OR ci.complaint_status = 'Closed'
-                          )
+                          AND osr.invoice_date IS NOT NULL
                       )
               )
               ORDER BY so.delivery_date NULLS LAST, so.id
@@ -2884,6 +2926,9 @@ class O2dService {
         ]
       );
 
+      // An open complaint hides the order from the Overdue Summary: refresh open pages
+      broadcast("overdue_summary_updated", { sale_order_id: Number(saleOrderId) || saleOrderId });
+
       return rows[0];
     } catch (error) {
       console.error("Error in createComplaintForSaleOrder:", error);
@@ -3292,7 +3337,13 @@ class O2dService {
       const query = `
         UPDATE public.complaint_info
         SET call_action = COALESCE(call_action, '{}'::jsonb) || $2::jsonb,
-            complaint_status = COALESCE($4, complaint_status), 
+            complaint_status = COALESCE($4, complaint_status),
+            -- complaint_closed_at follows the status: set when it becomes Closed, cleared if reopened
+            complaint_closed_at = CASE
+              WHEN $4::text IS NULL THEN complaint_closed_at
+              WHEN $4::text = 'Closed' THEN COALESCE(complaint_closed_at, now())
+              ELSE NULL
+            END,
             updated_at = now(),
             updated_by = $1
         WHERE complaint_id = $3
@@ -3576,10 +3627,9 @@ class O2dService {
             so.created_at,
             osr.invoice_no,
             osr.invoice_date::date::text AS invoice_date,
-            d.dispatch_date::text AS actual_dispatch_date,
-            (d.dispatch_date + 11)::text AS planned_payment_date,
-            (date_trunc('week', d.dispatch_date + 11))::date::text AS bucket_week_start,
-            (date_trunc('week', d.dispatch_date + 11) + INTERVAL '6 days')::date::text AS bucket_week_end,
+            planned.planned_payment_date::text AS planned_payment_date,
+            (date_trunc('week', planned.planned_payment_date))::date::text AS bucket_week_start,
+            (date_trunc('week', planned.planned_payment_date) + INTERVAL '6 days')::date::text AS bucket_week_end,
             osr.balance AS pending_balance,
             osr.is_collected,
             so.payment_status->>'payment_done_at' AS payment_done_at,
@@ -3589,27 +3639,22 @@ class O2dService {
             ON so.invoice_and_dispatch->'invoices' @> jsonb_build_array(
               jsonb_build_object('invoice', osr.invoice_no)
             )
+          -- Payment planned date: invoice date + 11 days + days the complaint was open
           CROSS JOIN LATERAL (
-            SELECT
-              CASE
-                WHEN NULLIF(BTRIM(so.invoice_and_dispatch->>'actual_dispatch_date'), '') IS NULL
-                  THEN NULL
-                WHEN LENGTH(BTRIM(so.invoice_and_dispatch->>'actual_dispatch_date')) <= 10
-                  THEN (so.invoice_and_dispatch->>'actual_dispatch_date')::date
-                ELSE ((so.invoice_and_dispatch->>'actual_dispatch_date')::timestamp
-                       AT TIME ZONE 'UTC' AT TIME ZONE 'Asia/Kolkata')::date
-              END AS dispatch_date
-          ) d
+            SELECT ${paymentPlannedDateSql("osr.invoice_date::date", "so.id")} AS planned_payment_date
+          ) planned
           WHERE osr.is_deleted = false
-            AND d.dispatch_date IS NOT NULL
+            AND osr.is_deleted = false
+            AND osr.invoice_date IS NOT NULL
+            AND planned.planned_payment_date IS NOT NULL
             AND LOWER(BTRIM(COALESCE(so.rod_size, ''))) <> 'dross'
             AND COALESCE(BTRIM(so.dispatch_info->>'dispatch_type'), '') <> 'Order Cancel'
             AND (
-              ((d.dispatch_date + 11) BETWEEN $1::date AND $2::date)
+              (planned.planned_payment_date BETWEEN $1::date AND $2::date)
               OR
               (
                 $3::boolean = true
-                AND (d.dispatch_date + 11) < $1::date
+                AND planned.planned_payment_date < $1::date
                 AND NULLIF(BTRIM(so.payment_status->>'payment_done_at'), '') IS NULL
                 AND COALESCE(BTRIM(so.payment_status->>'payment_status'), '') <> 'true'
               )
@@ -3689,8 +3734,10 @@ class O2dService {
         client_name,
         created_at,
         payment_status->>'payment_done_at' AS payment_done_at,
-        invoice_and_dispatch->>'actual_dispatch_date' AS actual_dispatch_date
-      FROM public.sales_orders
+        invoice_and_dispatch->>'actual_dispatch_date' AS actual_dispatch_date,
+        -- Payment planned date: invoice date + 11 days + days the complaint was open
+        (${paymentPlannedDateSql(SO_INVOICE_DATE_SQL("so"), "so.id")})::text AS planned_payment_date
+      FROM public.sales_orders so
       WHERE NULLIF(
         BTRIM(payment_status->>'payment_done_at'),
         ''
@@ -3711,22 +3758,9 @@ class O2dService {
           throw new Error(`Invalid payment_done_at for sales order ${row.order_id}.`);
         }
 
-        let plannedPaymentDate = null;
-        let onTime = false;
-
-        if (row.actual_dispatch_date) {
-          const plannedDeadline = addWorkingHours(row.actual_dispatch_date, 99);
-
-          if (!plannedDeadline) {
-            throw new Error(
-              `Could not calculate the planned payment deadline for sales order ${row.order_id}.`
-            );
-          }
-
-          plannedPaymentDate = getISTComponents(plannedDeadline)?.dateString || null;
-
-          onTime = paymentDate.rawDate <= plannedDeadline;
-        }
+        // On time = paid on or before the planned date (IST calendar date)
+        const plannedPaymentDate = row.planned_payment_date || null;
+        const onTime = Boolean(plannedPaymentDate) && paymentDate.dateString <= plannedPaymentDate;
 
         const date = paymentDate.dateString;
 
@@ -4775,6 +4809,12 @@ class O2dService {
       const query = `
         UPDATE public.complaint_info
         SET complaint_status = 'Closed',
+            -- When the complaint was closed (stored in UTC). Keep the first closing
+            -- time if it is closed again without being reopened.
+            complaint_closed_at = CASE
+              WHEN complaint_status = 'Closed' THEN COALESCE(complaint_closed_at, now())
+              ELSE now()
+            END,
             updated_at = now(),
             updated_by = $1
         WHERE complaint_id = $2
@@ -4784,6 +4824,11 @@ class O2dService {
       const values = [userId, complaint_id];
 
       const { rows } = await pool.query(query, values);
+
+      // Closing shows the order again in the Overdue Summary with its new due date
+      if (rows.length) {
+        broadcast("overdue_summary_updated", { sale_order_id: rows[0].sale_order_id });
+      }
 
       return rows.length ? rows[0] : null;
     } catch (error) {
@@ -5183,8 +5228,11 @@ class O2dService {
       const limitParameter = filterValues.length + 1;
       const offsetParameter = filterValues.length + 2;
       const ordersQuery = `
-        SELECT *
-        FROM sales_orders${whereClause}
+        SELECT
+          so.*,
+          -- Payment planned date: invoice date + 11 days + days the complaint was open
+          (${paymentPlannedDateSql(SO_INVOICE_DATE_SQL("so"), "so.id")})::text AS planned_payment_date
+        FROM sales_orders so${whereClause}
         ORDER BY created_at DESC NULLS LAST, id DESC
         LIMIT $${limitParameter} OFFSET $${offsetParameter}
       `;
@@ -5224,7 +5272,9 @@ class O2dService {
             osr.*,
             ci.complaint_status,
             ci.updated_at,
-            so.receiving_details ->> 'completion_timestamp' AS receiving_completion_timestamp
+            so.receiving_details ->> 'completion_timestamp' AS receiving_completion_timestamp,
+            -- Due date: invoice date + 11 days + days the complaint was open
+            (${paymentPlannedDateSql("osr.invoice_date::date", "osr.sale_order_id")})::text AS planned_payment_date
           FROM overdue_summary_report osr
           LEFT JOIN complaint_info ci
             ON osr.sale_order_id = ci.sale_order_id
@@ -5233,9 +5283,12 @@ class O2dService {
           WHERE osr.is_deleted = false
             AND osr.is_collected = false
             AND LOWER(BTRIM(COALESCE(so.dispatch_type, ''))) <> 'advance'
-            AND (
-              ci.sale_order_id IS NULL
-              OR ci.complaint_status = 'Closed'
+            -- Hide the order while any of its complaints is still open
+            AND NOT EXISTS (
+              SELECT 1
+              FROM complaint_info open_ci
+              WHERE open_ci.sale_order_id = osr.sale_order_id
+                AND open_ci.complaint_status IS DISTINCT FROM 'Closed'
             )
           ORDER BY
             COALESCE(
@@ -5782,146 +5835,255 @@ class O2dService {
     }
   }
 
-  async updateInvoiceAndDispatchInfoFromTally(orderId, dispatchData, userId, total_invoice_amount) {
-    try {
-      const { actual_dispatch_date, invoices, invoice_completed_at } = dispatchData;
+  /**
+   * Inserts the overdue summary row for an invoice, unless the order is an
+   * Advance dispatch or the invoice number is already tracked.
+   * `db` is either the pool or a client inside an open transaction.
+   * Returns true when a new row was inserted.
+   */
+  async insertOverdueRowForInvoice(
+    db,
+    { orderId, invoiceNo, invoiceDate, clientName, balance, invoiceUrl, dispatchType }
+  ) {
+    const trimmedInvoiceNo = String(invoiceNo || "").trim();
 
-      // 1. Fetch current invoice_and_dispatch from the database
-      // const fetchQuery = `SELECT invoice_and_dispatch, client_name FROM public.sales_orders WHERE id = $1`;
-      const fetchQuery = `SELECT so.invoice_and_dispatch, so.client_name, EXISTS ( SELECT 1 FROM users u WHERE u.id::text = so.invoice_and_dispatch->>'assign_to' AND u.role = 'Invoice Executive' AND u.department = 'Accounts' ) AS is_assigned_to_invoice_executive FROM public.sales_orders so WHERE so.id = $1`;
-      const { rows } = await pool.query(fetchQuery, [orderId]);
+    if (!orderId || !trimmedInvoiceNo) {
+      return false;
+    }
+
+    if (
+      String(dispatchType || "")
+        .trim()
+        .toLowerCase() === "advance"
+    ) {
+      console.log(`Skipping overdue summary insertion for Advance order ${orderId}.`);
+      return false;
+    }
+
+    const insertResult = await db.query(
+      `INSERT INTO public.overdue_summary_report (
+        sale_order_id,
+        invoice_date,
+        invoice_no,
+        client_name,
+        balance,
+        invoice_url
+      )
+      SELECT $1, $2, $3::text, $4, $5, $6
+      WHERE NOT EXISTS (
+        SELECT 1
+        FROM public.overdue_summary_report existing
+        WHERE NULLIF(BTRIM(existing.invoice_no::text), '') IS NOT NULL
+          AND LOWER(BTRIM(existing.invoice_no::text)) = LOWER($3::text)
+      )`,
+      [
+        orderId,
+        invoiceDate || null,
+        trimmedInvoiceNo,
+        clientName || null,
+        balance ?? null,
+        invoiceUrl || null,
+      ]
+    );
+
+    if (insertResult.rowCount === 0) {
+      console.log(`Overdue summary already tracks invoice ${trimmedInvoiceNo}; no new row.`);
+      return false;
+    }
+
+    console.log(
+      `Inserted invoice ${trimmedInvoiceNo} into overdue_summary_report for Order ID: ${orderId}`
+    );
+    return true;
+  }
+
+  /**
+   * Saves a Tally invoice on the order and creates its overdue summary row
+   * in a single transaction: either both are saved or neither is.
+   *
+   * - Same invoice number sent again (Tally retry): no change to the order,
+   *   but the overdue row is created if it is missing. Returns the order.
+   * - A different invoice number while the order already has one: 409.
+   */
+  async updateInvoiceAndDispatchInfoFromTally(orderId, dispatchData, userId, total_invoice_amount) {
+    const { actual_dispatch_date, invoices, invoice_completed_at } = dispatchData;
+    const incomingInvoice = invoices?.[0] || null;
+    const incomingInvoiceNo = String(incomingInvoice?.invoice || "").trim();
+    const balance = parseAmount(total_invoice_amount);
+
+    const client = await pool.connect();
+    let overdueRowInserted = false;
+    let notifyCrm = false;
+    let resultRow = null;
+
+    try {
+      await client.query("BEGIN");
+
+      // 1. Lock the order row so two Tally calls for one order cannot interleave
+      const { rows } = await client.query(
+        `SELECT
+          so.id,
+          so.invoice_and_dispatch,
+          so.client_name,
+          so.dispatch_type,
+          EXISTS (
+            SELECT 1 FROM users u
+            WHERE u.id::text = so.invoice_and_dispatch->>'assign_to'
+              AND u.role = 'Invoice Executive'
+              AND u.department = 'Accounts'
+          ) AS is_assigned_to_invoice_executive
+        FROM public.sales_orders so
+        WHERE so.id = $1
+        FOR UPDATE OF so`,
+        [orderId]
+      );
 
       if (rows.length === 0) {
-        throw new Error("Sales order not found");
+        const error = new Error(`Sales order not found for ID: ${orderId}`);
+        error.statusCode = HTTP_STATUS.NOT_FOUND;
+        throw error;
       }
 
-      if (!rows[0].is_assigned_to_invoice_executive) {
-        throw new ForbiddenError("Sales order is not assigned to an Invoice Executive");
-      }
+      const order = rows[0];
+      const currentDispatchInfo = order.invoice_and_dispatch || {};
+      const existingInvoices = Array.isArray(currentDispatchInfo.invoices)
+        ? currentDispatchInfo.invoices
+        : [];
 
-      // 2. Parse existing data or initialize an empty structure
-      let currentDispatchInfo = rows[0].invoice_and_dispatch || {};
+      const sameInvoice = existingInvoices.find(
+        (inv) =>
+          String(inv?.invoice || "")
+            .trim()
+            .toLowerCase() === incomingInvoiceNo.toLowerCase()
+      );
 
-      if (!currentDispatchInfo.invoices) {
-        currentDispatchInfo.invoices = [];
-      }
-
-      // 3. Check for existing invoice and RETURN EARLY if found
-      if (invoices && invoices.length > 0) {
-        const incomingInvoiceNo = invoices[0].invoice;
-        const invoiceExists = currentDispatchInfo.invoices.some(
-          (inv) => inv.invoice === incomingInvoiceNo
+      if (sameInvoice) {
+        // 2a. Tally retry: keep the order as is, only make sure the overdue row exists
+        console.log(
+          `Invoice ${incomingInvoiceNo} already saved for Order ID: ${orderId}; ensuring overdue row.`
         );
 
-        if (invoiceExists) {
-          console.log(
-            `Invoice ${incomingInvoiceNo} already exists for Order ID: ${orderId}. Aborting update to maintain single invoice rule.`
+        overdueRowInserted = await this.insertOverdueRowForInvoice(client, {
+          orderId,
+          invoiceNo: incomingInvoiceNo,
+          invoiceDate: currentDispatchInfo.actual_dispatch_date || actual_dispatch_date,
+          clientName: order.client_name,
+          balance: parseAmount(currentDispatchInfo.total_invoice_amount) ?? balance,
+          invoiceUrl: sameInvoice.invoice_url,
+          dispatchType: order.dispatch_type,
+        });
+
+        const { rows: currentRows } = await client.query(
+          `SELECT * FROM public.sales_orders WHERE id = $1`,
+          [orderId]
+        );
+        resultRow = currentRows[0];
+      } else {
+        // 2b. Single invoice rule: a different invoice is not allowed
+        if (existingInvoices.length > 0) {
+          const error = new Error(
+            `Invoice already exists for Order ID: ${orderId}. No update performed.`
           );
-          // Return immediately. No data is changed, no notifications sent.
-          return rows[0];
+          error.statusCode = HTTP_STATUS.CONFLICT;
+          throw error;
         }
+
+        if (!order.is_assigned_to_invoice_executive) {
+          throw new ForbiddenError("Sales order is not assigned to an Invoice Executive");
+        }
+
+        // 3. Build the new invoice_and_dispatch value
+        const nextDispatchInfo = { ...currentDispatchInfo, invoices: [...existingInvoices] };
+
+        if (actual_dispatch_date) {
+          nextDispatchInfo.actual_dispatch_date = actual_dispatch_date;
+        }
+
+        let assignToStr = ``;
+
+        if (invoice_completed_at) {
+          const thankYouAndIntimationStage = ORDER_STAGES.thank_you_and_intimation_stage;
+          nextDispatchInfo.invoice_completed_at = invoice_completed_at;
+          nextDispatchInfo.total_invoice_amount = total_invoice_amount;
+          assignToStr = `,assigned_to = (SELECT crm FROM public.customers WHERE company_name = public.sales_orders.client_name OR public.sales_orders.client_name::text = ANY(child_companies) LIMIT 1), order_status = '${thankYouAndIntimationStage}'`;
+          notifyCrm = true;
+        }
+
+        if (Array.isArray(invoices) && invoices.length > 0) {
+          nextDispatchInfo.invoices = [...nextDispatchInfo.invoices, ...invoices];
+        }
+
+        // 4. Save the order
+        const updateResult = await client.query(
+          `UPDATE public.sales_orders
+          SET
+            invoice_and_dispatch = $1::jsonb,
+            updated_at = now(),
+            updated_by = $2
+            ${assignToStr}
+          WHERE id = $3
+          RETURNING *;`,
+          [JSON.stringify(nextDispatchInfo), userId, orderId]
+        );
+        resultRow = updateResult.rows[0];
+
+        // 5. Create the overdue summary row for this invoice
+        overdueRowInserted = await this.insertOverdueRowForInvoice(client, {
+          orderId,
+          invoiceNo: incomingInvoiceNo,
+          invoiceDate: actual_dispatch_date,
+          clientName: order.client_name,
+          balance,
+          invoiceUrl: incomingInvoice?.invoice_url,
+          dispatchType: order.dispatch_type,
+        });
       }
 
-      // 4. Incrementally update fields based on what was passed in the request
-      if (actual_dispatch_date) {
-        currentDispatchInfo.actual_dispatch_date = actual_dispatch_date;
-      }
-
-      let assignToStr = ``;
-
-      if (invoice_completed_at) {
-        const thankYouAndIntimationStage = ORDER_STAGES.thank_you_and_intimation_stage;
-        currentDispatchInfo.invoice_completed_at = invoice_completed_at;
-        currentDispatchInfo.total_invoice_amount = total_invoice_amount;
-        assignToStr = `,assigned_to = (SELECT crm FROM public.customers WHERE company_name = public.sales_orders.client_name OR public.sales_orders.client_name::text = ANY(child_companies) LIMIT 1), order_status = '${thankYouAndIntimationStage}'`;
-
-        const sendNotificationToCrm = async (order_id) => {
-          try {
-            const crmIdResult = await pool.query(
-              `select c.crm from sales_orders so inner join customers c on so.client_name = c.company_name or so.client_name = any(c.child_companies)
-          where so.id = $1`,
-              [order_id]
-            );
-
-            if (crmIdResult.rows.length === 0 || crmIdResult.rows[0].crm === null) {
-              throw new Error("Please Assign CRM First");
-            }
-            const crmId = crmIdResult.rows[0].crm;
-
-            const notif = await createNotification(
-              crmId,
-              `Invoice & Dispatch Phase Completed for Order ID: ${orderId}.`,
-              "invoice_and_dispatch_completed_notification_to_crm"
-            );
-            emitToUser(crmId, "new_notification", notif);
-          } catch (error) {
-            console.log("error while sending notification to crm: ", error);
-          }
-        };
-
-        sendNotificationToCrm(orderId);
-      }
-
-      // 5. Append new invoice and save to overdue summary report
-      if (invoices && Array.isArray(invoices) && invoices.length > 0) {
-        console.log("Processing new invoice -> ", invoices);
-
-        const clientName = rows[0].client_name || null;
-        const invoiceDate = invoices[0].dispatch_timestamp || null;
-        const invoiceNo = invoices[0].invoice || null;
-        const invoiceUrl = invoices[0].invoice_url || null;
-
-        // const insertQuery = `INSERT INTO public.overdue_summary_report (
-        //     sale_order_id,
-        //     invoice_date,
-        //     invoice_no,
-        //     client_name,
-        //     balance,
-        //     invoice_url
-        // )
-        // VALUES (
-        //     $1,
-        //     $2,
-        //     $3,
-        //     $4,
-        //     $6,
-        //     $5
-        // )`;
-
-        // await pool.query(insertQuery, [
-        //   orderId,
-        //   invoiceDate,
-        //   invoiceNo,
-        //   clientName,
-        //   invoiceUrl,
-        //   total_invoice_amount,
-        // ]);
-
-        currentDispatchInfo.invoices = [...currentDispatchInfo.invoices, ...invoices];
-      }
-
-      // 6. Save the merged data back to the database
-      const updateQuery = `
-      UPDATE public.sales_orders
-      SET 
-        invoice_and_dispatch = $1::jsonb,
-        updated_at = now(),
-        updated_by = $2
-        ${assignToStr}
-      WHERE id = $3
-      RETURNING *;
-    `;
-
-      const updateResult = await pool.query(updateQuery, [
-        JSON.stringify(currentDispatchInfo),
-        userId,
-        orderId,
-      ]);
-
-      return updateResult.rows[0];
+      await client.query("COMMIT");
     } catch (error) {
-      console.error("Error in updateDispatchInfo: ", error);
+      await client.query("ROLLBACK").catch(() => {});
+      console.error("Error in updateInvoiceAndDispatchInfoFromTally: ", error);
       throw error;
+    } finally {
+      client.release();
+    }
+
+    // 6. After commit: tell open Overdue Summary pages to reload, and notify the CRM
+    if (overdueRowInserted) {
+      broadcast("overdue_summary_updated", {
+        sale_order_id: orderId,
+        invoice_no: incomingInvoiceNo,
+      });
+    }
+
+    if (notifyCrm) {
+      this.notifyCrmOfInvoiceCompletion(orderId);
+    }
+
+    return resultRow;
+  }
+
+  async notifyCrmOfInvoiceCompletion(orderId) {
+    try {
+      const crmIdResult = await pool.query(
+        `select c.crm from sales_orders so inner join customers c on so.client_name = c.company_name or so.client_name = any(c.child_companies)
+        where so.id = $1`,
+        [orderId]
+      );
+
+      if (crmIdResult.rows.length === 0 || crmIdResult.rows[0].crm === null) {
+        throw new Error("Please Assign CRM First");
+      }
+      const crmId = crmIdResult.rows[0].crm;
+
+      const notif = await createNotification(
+        crmId,
+        `Invoice & Dispatch Phase Completed for Order ID: ${orderId}.`,
+        "invoice_and_dispatch_completed_notification_to_crm"
+      );
+      emitToUser(crmId, "new_notification", notif);
+    } catch (error) {
+      console.log("error while sending notification to crm: ", error);
     }
   }
 
@@ -5934,60 +6096,30 @@ class O2dService {
     crn
   ) {
     try {
-      // console.log("Received Invoice Details from Tally: ", {
-      //   actual_dispatch_date,
-      //   invoice_number,
-      //   quantity,
-      //   total_invoice_amount,
-      //   crn
-      // });
-
-      // 1. Extract orderId from invoice_number
-      // e.g., "2026-27/071" -> "071" -> 71
-      const invoiceParts = invoice_number.split("/");
-      const orderIdString = invoiceParts[invoiceParts.length - 1];
+      // The CRN sent by Tally (terms_of_delivery) is our sales order id
       const orderId = parseInt(crn, 10);
 
       if (isNaN(orderId)) {
-        throw new Error(`Invalid order ID ${orderId}`);
-      }
-
-      const isInvoiceAlreadyExists = await pool.query(
-        `SELECT COALESCE(jsonb_array_length(invoice_and_dispatch->'invoices'), 0) > 0 AS has_invoices
-        FROM sales_orders
-        WHERE id = $1;`,
-        [orderId]
-      );
-
-      if (isInvoiceAlreadyExists.rows[0]?.has_invoices) {
-        console.log(
-          `Invoice already exists for Order ID: ${orderId}. Aborting update to maintain single invoice rule.`
-        );
-
-        const error = new Error(
-          `Invoice already exists for Order ID: ${orderId}. No update performed.`
-        );
-        error.statusCode = HTTP_STATUS.CONFLICT;
-
+        const error = new Error(`Invalid order ID (CRN): ${crn}`);
+        error.statusCode = HTTP_STATUS.BAD_REQUEST;
         throw error;
       }
 
-      // 2. Format the dispatch data
       const dispatchData = {
         actual_dispatch_date: actual_dispatch_date,
         invoices: [
           {
-            invoice: invoice_number,
+            invoice: String(invoice_number).trim(),
             quantity_dispatched: quantity,
             invoice_url: null,
-            dispatch_timestamp: new Date().toISOString(), // Creates timestamp like "2026-08-18T10:22:59.557Z"
+            dispatch_timestamp: new Date().toISOString(),
           },
         ],
         invoice_completed_at: new Date().toISOString(),
       };
 
-      // 3. Call the update function
-      // (Using `this.` assuming both functions belong to the same class/service)
+      // Saves the invoice and creates the overdue summary row in one transaction.
+      // The single invoice rule (409) and Tally retries are handled there.
       const updateResult = await this.updateInvoiceAndDispatchInfoFromTally(
         orderId,
         dispatchData,
@@ -7586,76 +7718,8 @@ class O2dService {
 
       if (quality_confirmation_status !== undefined) {
         deliveryPayload.quality_confirmation_status = quality_confirmation_status;
-
-        // If quality confirmation is true, push data to overdue_summary_report
-        if (true) {
-          // 1. Fetch the necessary invoice and client data from sales_orders
-          const fetchOrderQuery = `SELECT client_name, invoice_and_dispatch, dispatch_type FROM public.sales_orders WHERE id = $1`;
-          const fetchResult = await pool.query(fetchOrderQuery, [id]);
-
-          if (fetchResult.rows.length > 0) {
-            const orderData = fetchResult.rows[0];
-            const clientName = orderData.client_name;
-            const invoiceAndDispatch = orderData.invoice_and_dispatch || {};
-            const invoices = invoiceAndDispatch.invoices || [];
-            const totalInvoiceAmount = invoiceAndDispatch.total_invoice_amount || null;
-            const actualDispatchDate = invoiceAndDispatch.actual_dispatch_date || null;
-
-            // Ensure an invoice actually exists before trying to insert
-            const isAdvanceDispatch =
-              String(orderData.dispatch_type || "")
-                .trim()
-                .toLowerCase() === "advance";
-
-            if (isAdvanceDispatch) {
-              console.log(`Skipping overdue summary insertion for Advance order ${id}.`);
-            } else if (invoices.length > 0) {
-              const invoiceDate = invoices[0].dispatch_timestamp || null;
-              const invoiceNo = invoices[0].invoice || null;
-              const invoiceUrl = invoices[0].invoice_url || null;
-
-              // Insert only if this invoice is not already tracked for any order.
-              const insertOverdueQuery = `
-                INSERT INTO public.overdue_summary_report (
-                  sale_order_id,
-                  invoice_date,
-                  invoice_no,
-                  client_name,
-                  balance,
-                  invoice_url
-                )
-                SELECT $1, $2, $3::text, $4, $5, $6
-                WHERE NULLIF(BTRIM($3::text), '') IS NULL
-                  OR NOT EXISTS (
-                    SELECT 1
-                    FROM public.overdue_summary_report existing
-                    WHERE NULLIF(BTRIM(existing.invoice_no::text), '') IS NOT NULL
-                      AND LOWER(BTRIM(existing.invoice_no::text)) = LOWER(BTRIM($3::text))
-                  )
-              `;
-
-              const insertResult = await pool.query(insertOverdueQuery, [
-                id,
-                actualDispatchDate,
-                invoiceNo,
-                clientName,
-                totalInvoiceAmount,
-                invoiceUrl,
-              ]);
-              if (insertResult.rowCount === 0) {
-                console.log(`Skipping overdue insertion; invoice ${invoiceNo} already exists.`);
-              } else {
-                console.log(
-                  `Successfully inserted into overdue_summary_report for Order ID: ${id}`
-                );
-              }
-            } else {
-              console.log(
-                `No invoice found in invoice_and_dispatch for Order ID: ${id}. Skipping overdue summary report insertion.`
-              );
-            }
-          }
-        }
+        // The overdue summary row is created when Tally sends the invoice
+        // (invoice-details-from-tally), not on quality confirmation.
       }
 
       if (quality_confirmation_timestamp !== undefined) {
@@ -8678,32 +8742,22 @@ class O2dService {
           so.*,
           osr.invoice_no,
           osr.invoice_date::date AS invoice_date,
-          d.dispatch_date::text AS actual_dispatch_date,
-          (d.dispatch_date + 11)::text AS planned_payment_date,
+          planned.planned_payment_date::text AS planned_payment_date,
           osr.balance AS pending_balance,
           osr.is_collected
         FROM public.overdue_summary_report osr
         INNER JOIN public.sales_orders so
           ON osr.sale_order_id = so.id
+        -- Payment planned date: invoice date + 11 days + days the complaint was open
         CROSS JOIN LATERAL (
-          SELECT
-            CASE
-              WHEN NULLIF(BTRIM(so.invoice_and_dispatch->>'actual_dispatch_date'), '') IS NULL
-                THEN NULL
-              WHEN LENGTH(BTRIM(so.invoice_and_dispatch->>'actual_dispatch_date')) <= 10
-                THEN (so.invoice_and_dispatch->>'actual_dispatch_date')::date
-              ELSE ((so.invoice_and_dispatch->>'actual_dispatch_date')::timestamp
-                     AT TIME ZONE 'UTC' AT TIME ZONE 'Asia/Kolkata')::date
-            END AS dispatch_date
-        ) d
+          SELECT ${paymentPlannedDateSql("osr.invoice_date::date", "osr.sale_order_id")} AS planned_payment_date
+        ) planned
         WHERE osr.is_collected = false
           AND osr.is_deleted = false
           AND osr.invoice_no IS NOT NULL
           AND BTRIM(osr.invoice_no::text) <> ''
-          AND d.dispatch_date IS NOT NULL
-          AND (d.dispatch_date + 11) <= (NOW() AT TIME ZONE 'Asia/Kolkata')::date
-          AND NULLIF(BTRIM(so.payment_status->>'payment_done_at'), '') IS NULL
-          AND COALESCE(BTRIM(so.payment_status->>'payment_status'), '') <> 'true'
+          AND osr.invoice_date IS NOT NULL
+          AND planned.planned_payment_date <= (NOW() AT TIME ZONE 'Asia/Kolkata')::date
           AND LOWER(BTRIM(COALESCE(so.dispatch_type, ''))) <> 'advance'
           AND LOWER(BTRIM(COALESCE(so.rod_size, ''))) <> 'dross'
           AND COALESCE(BTRIM(so.dispatch_info->>'dispatch_type'), '') <> 'Order Cancel'
@@ -8740,8 +8794,8 @@ class O2dService {
             
             (NULLIF(BTRIM(so.vehicle_arrangement->>'actual_deliver_date'), '')::timestamptz
               AT TIME ZONE 'Asia/Kolkata') AS actual_deliver_date,
-            ((NULLIF(BTRIM(so.vehicle_arrangement->>'actual_deliver_date'), '')::timestamptz
-              + INTERVAL '10 days') AT TIME ZONE 'Asia/Kolkata') AS planned_payment_date,
+            -- Payment planned date: invoice date + 11 days + days the complaint was open
+            (${paymentPlannedDateSql(SO_INVOICE_DATE_SQL("so"), "so.id")})::text AS planned_payment_date,
             (NULLIF(BTRIM(so.payment_status->>'payment_done_at'), '')::timestamptz
               AT TIME ZONE 'Asia/Kolkata') AS actual_payment_date
           FROM public.sales_orders so
@@ -8754,7 +8808,7 @@ class O2dService {
                 AND osr.is_collected = false
             ) balance_summary ON TRUE
 
-          WHERE NULLIF(BTRIM(so.vehicle_arrangement->>'actual_deliver_date'), '') IS NOT NULL
+          WHERE NULLIF(BTRIM(so.invoice_and_dispatch->>'actual_dispatch_date'), '') IS NOT NULL
             AND NULLIF(BTRIM(so.payment_status->>'payment_done_at'), '') IS NOT NULL
             AND so.payment_status->>'payment_status' = 'true'
             AND LOWER(BTRIM(COALESCE(so.rod_size, ''))) <> 'dross'
@@ -8765,7 +8819,9 @@ class O2dService {
         SELECT *
         FROM normalized_payments
         WHERE actual_payment_date::date <= $1::date
-          AND planned_payment_date < actual_payment_date
+          AND planned_payment_date IS NOT NULL
+          -- Late = paid after the planned date (calendar date in IST)
+          AND actual_payment_date::date > planned_payment_date::date
         ORDER BY planned_payment_date ASC, id ASC;
       `;
 

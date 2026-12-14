@@ -1491,7 +1491,16 @@ class O2dController {
         });
       }
 
-      // 4. Pass parsed data and S3 PDF URL to the service
+      // The invoice total becomes the opening balance in the overdue summary, so it must be a number.
+      const invoiceAmount = Number(String(total_invoice_amount).replace(/,/g, "").trim());
+      if (!Number.isFinite(invoiceAmount)) {
+        return res.status(400).json({
+          status: "fail",
+          message: "Invalid payload: 'total_invoice_amount' must be a number.",
+        });
+      }
+
+      // Saves the invoice on the order and creates its overdue summary row in one transaction
       const updatedOrder = await o2dService.receiveInvoiceDetailsFromTally(
         actual_dispatch_date,
         invoice_number,
@@ -1507,6 +1516,16 @@ class O2dController {
         data: updatedOrder,
       });
     } catch (error) {
+      // Record the failure so a lost Tally invoice is visible in error logs
+      try {
+        await errorLogsService.createErrorLog(
+          "invoice-details-from-tally",
+          error?.message || "Failed to process invoice details from Tally",
+          { statusCode: error?.statusCode || 500, payload: req.body }
+        );
+      } catch (logError) {
+        console.error("Failed to write error log for invoice-details-from-tally: ", logError);
+      }
       next(error);
     }
   };

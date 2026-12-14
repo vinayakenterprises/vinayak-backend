@@ -670,12 +670,98 @@ export const getPlannedCnDnTime = (actualDeliveryDateStr) => {
   }
 };
 
-// 9. Payment: actual_dispatch_date + 90 working hours (10 working days)
-export const getPlannedPaymentTime = (actualDispatchDateStr) => {
-  if (!actualDispatchDateStr) return "N/A";
+// ---------------------------------------------------------------------------
+// O2D payment planned date / due date (sales orders only; not used by Purchase).
+// Same rule as paymentPlannedDateSql in vinayak-backend/src/services/o2d.service.js.
+//
+//   due date = invoice date + 11 calendar days + days the complaint was open
+//   (Sundays and holidays count.)
+//   e.g. invoice 23 Nov, complaint opened 24 Nov and closed 26 Nov (2 days)
+//        -> 23 Nov + 11 + 2 = 6 Dec
+//   No complaint: invoice date + 11.
+//   Several complaints: open days = earliest opened date to latest closed date.
+//   A complaint still open: no due date yet (null).
+//   Dates are IST calendar dates; complaint_closed_at is stored in UTC.
+// ---------------------------------------------------------------------------
+export const PAYMENT_TAT_DAYS = 11;
+
+// Invoice date (date or timestamp) -> IST "YYYY-MM-DD"
+const toInvoiceDateKey = (value) => {
+  if (!value) return null;
+  const str = String(value).trim();
+  if (/^\d{4}-\d{2}-\d{2}$/.test(str)) return str;
+  return getISTComponents(str)?.dateString || null;
+};
+
+// UTC timestamp (complaint created/closed) -> IST "YYYY-MM-DD"
+const toIstDateKey = (value) => (value ? getISTComponents(value)?.dateString || null : null);
+
+const dateKeyToUtcMs = (key) => {
+  const [y, m, d] = key.split("-").map(Number);
+  return Date.UTC(y, m - 1, d);
+};
+
+const addDaysToDateKey = (key, days) =>
+  new Date(dateKeyToUtcMs(key) + days * 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
+
+const daysBetweenDateKeys = (fromKey, toKey) =>
+  Math.round((dateKeyToUtcMs(toKey) - dateKeyToUtcMs(fromKey)) / (24 * 60 * 60 * 1000));
+
+/**
+ * Due date (payment planned date) as "YYYY-MM-DD", or null when there is no invoice date
+ * or a complaint on the order is still open.
+ * @param {string} invoiceDate - invoice date from Tally (invoice_and_dispatch.actual_dispatch_date)
+ * @param {Array} complaints - complaint_info rows of the order
+ *   (created_at, complaint_closed_at, updated_at, complaint_status)
+ */
+export const getPaymentPlannedDate = (invoiceDate, complaints = []) => {
+  const invoiceKey = toInvoiceDateKey(invoiceDate);
+  if (!invoiceKey) return null;
+
+  const orderComplaints = Array.isArray(complaints) ? complaints.filter(Boolean) : [];
+  if (orderComplaints.length === 0) {
+    return addDaysToDateKey(invoiceKey, PAYMENT_TAT_DAYS);
+  }
+
+  if (orderComplaints.some((complaint) => complaint.complaint_status !== "Closed")) {
+    return null;
+  }
+
+  const openedKeys = orderComplaints
+    .map((complaint) => toIstDateKey(complaint.created_at))
+    .filter(Boolean)
+    .sort();
+  const closedKeys = orderComplaints
+    .map((complaint) => toIstDateKey(complaint.complaint_closed_at || complaint.updated_at))
+    .filter(Boolean)
+    .sort();
+
+  const openDays =
+    openedKeys.length && closedKeys.length
+      ? Math.max(0, daysBetweenDateKeys(openedKeys[0], closedKeys[closedKeys.length - 1]))
+      : 0;
+
+  return addDaysToDateKey(invoiceKey, PAYMENT_TAT_DAYS + openDays);
+};
+
+// Planned date for display/delay maths: an API-computed date wins over local calculation
+const resolvePaymentPlannedDate = (invoiceDate, { complaints = [], plannedDate } = {}) =>
+  plannedDate !== undefined ? plannedDate || null : getPaymentPlannedDate(invoiceDate, complaints);
+
+// Deadline instant: end of the working day (6:30 PM IST) on the planned date
+export const getPaymentDeadline = (plannedDateKey) => {
+  if (!plannedDateKey) return null;
+  const [y, m, d] = String(plannedDateKey).slice(0, 10).split("-").map(Number);
+  return createISTDate(y, m - 1, d, 18, 30);
+};
+
+// 9. Payment: invoice date + 11 calendar days, paused by complaints (see above)
+export const getPlannedPaymentTime = (invoiceDateStr, options = {}) => {
+  if (!invoiceDateStr && !options.plannedDate) return "N/A";
   try {
-    const planned = addWorkingHours(actualDispatchDateStr, 90);
-    return planned ? formatDateOnly(planned) : "N/A";
+    const planned = resolvePaymentPlannedDate(invoiceDateStr, options);
+    if (!planned) return invoiceDateStr ? "On hold (complaint open)" : "N/A";
+    return formatDateOnly(planned);
   } catch (err) {
     console.error(err);
     return "N/A";
@@ -881,11 +967,11 @@ export const getLateHoursCnDn = (actualDeliveryDateStr, cnOrDnIssueTimestampStr)
   }
 };
 
-// Payment Late Hours
-export const getLateHoursPayment = (actualDispatchDateStr, paymentDoneAtStr) => {
-  if (!actualDispatchDateStr) return null;
+// Payment Late Hours: working hours after the payment deadline (planned date, 6:30 PM IST)
+export const getLateHoursPayment = (invoiceDateStr, paymentDoneAtStr, options = {}) => {
+  if (!invoiceDateStr && !options.plannedDate) return null;
   try {
-    const planned = addWorkingHours(actualDispatchDateStr, 90);
+    const planned = getPaymentDeadline(resolvePaymentPlannedDate(invoiceDateStr, options));
     if (!planned) return null;
     const diff = getWorkingHoursDiff(planned, paymentDoneAtStr);
     if (paymentDoneAtStr) return diff;
