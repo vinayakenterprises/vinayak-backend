@@ -12,6 +12,7 @@ import { toPlannedDueAt, toReceivedAt } from "../utils/helpers/purchaseDates.js"
 import { cnDnSql } from "../utils/helpers/purchaseCnDn.js";
 import { createNotification } from "./notification.service.js";
 import { emitToUser } from "../utils/socket.js";
+import errorLogsService from "./errorLogs.service.js";
 import {
   REPLACEMENT_OVERDUE,
   REPLACEMENT_STATE,
@@ -378,9 +379,20 @@ class PurchaseService {
 
   completePOCreationFromTally = async (data, poPdfFile = null) => {
     const client = await pool.connect();
+    let processingStage = "connecting_to_database";
+    let pdfUrl = null;
+    let crn = data?.crn ?? null;
+    const pdfFileMetadata = poPdfFile
+      ? {
+          originalname: poPdfFile.originalname,
+          mimetype: poPdfFile.mimetype,
+          size: poPdfFile.size,
+        }
+      : null;
 
     try {
-      const { crn, ...poData } = data;
+      const { crn: purchaseId, ...poData } = data;
+      crn = purchaseId;
 
       if (!crn) {
         const error = new Error("CRN is required");
@@ -388,8 +400,10 @@ class PurchaseService {
         throw error;
       }
 
+      processingStage = "starting_database_transaction";
       await client.query("BEGIN");
 
+      processingStage = "finding_purchase_order";
       const crnData = await client.query(
         `SELECT id, accounts_info
        FROM public.purchases
@@ -431,9 +445,13 @@ class PurchaseService {
 
       // Case 1: New PO creation
       if (!existingPO) {
-        let pdfUrl = null;
         if (poPdfFile) {
+          processingStage = "uploading_po_pdf_to_s3";
           pdfUrl = await uploadFileToS3(poPdfFile, s3FolderPath);
+          console.log("Purchase PO PDF uploaded to S3:", pdfUrl);
+          if (typeof pdfUrl !== "string" || !pdfUrl.trim()) {
+            throw new Error("Purchase PO PDF upload did not return an S3 URL.");
+          }
         }
 
         const finalPoData = {
@@ -460,10 +478,13 @@ class PurchaseService {
         RETURNING *;
       `;
 
+        processingStage = "saving_po_details_to_database";
         const result = await client.query(query, [crn, JSON.stringify(finalPoData)]);
 
+        processingStage = "committing_database_transaction";
         await client.query("COMMIT");
 
+        processingStage = "sending_po_completion_notifications";
         const vendorResult = await client.query(
           `SELECT vendor_name
             FROM public.vendors_data
@@ -500,12 +521,13 @@ class PurchaseService {
         };
       }
 
-      // Compare existing and incoming PO data before uploading to S3
+      // Compare PO data, while allowing a replacement PDF to be saved independently.
       const existingData = JSON.stringify(normalize(existingPO, true));
       const incomingData = JSON.stringify(normalize(poData, true));
 
-      // Case 2: No changes -> skip S3 upload completely
-      if (existingData === incomingData) {
+      // A replacement PDF must be saved even when the Tally PO fields are unchanged.
+      if (existingData === incomingData && !poPdfFile) {
+        processingStage = "committing_database_transaction";
         await client.query("COMMIT");
 
         return {
@@ -515,10 +537,15 @@ class PurchaseService {
         };
       }
 
-      // Case 3: Existing PO has changes -> upload new PDF if provided, else retain existing URL
-      let pdfUrl = existingPO.pdf_url || null;
+      // Update PO data and replace the PDF when one is attached.
+      pdfUrl = existingPO.pdf_url || null;
       if (poPdfFile) {
+        processingStage = "uploading_po_pdf_to_s3";
         pdfUrl = await uploadFileToS3(poPdfFile, s3FolderPath);
+        console.log("Purchase PO PDF uploaded to S3:", pdfUrl);
+        if (typeof pdfUrl !== "string" || !pdfUrl.trim()) {
+          throw new Error("Purchase PO PDF upload did not return an S3 URL.");
+        }
       }
 
       const finalPoData = {
@@ -545,8 +572,10 @@ class PurchaseService {
       RETURNING *;
     `;
 
+      processingStage = "saving_po_details_to_database";
       const updateResult = await client.query(updateQuery, [crn, JSON.stringify(finalPoData)]);
 
+      processingStage = "committing_database_transaction";
       await client.query("COMMIT");
 
       return {
@@ -555,8 +584,35 @@ class PurchaseService {
         data: updateResult.rows[0],
       };
     } catch (err) {
-      await client.query("ROLLBACK");
-      console.error("Error in completing PO creation from Tally:", err.message);
+      try {
+        await client.query("ROLLBACK");
+      } catch (rollbackError) {
+        console.error("Failed to roll back purchase PO Tally transaction:", rollbackError);
+      }
+
+      console.error("Error in completing PO creation from Tally:", err);
+      try {
+        await errorLogsService.createErrorLog(
+          "purchase-po-from-tally",
+          err.message || "Failed to save Tally purchase PO details.",
+          {
+            processingStage,
+            crn,
+            tallyDetails: data || {},
+            pdfFileReceived: Boolean(poPdfFile),
+            pdfFile: pdfFileMetadata,
+            pdfUrl,
+            error: {
+              name: err.name,
+              message: err.message,
+              code: err.code,
+              stack: err.stack,
+            },
+          }
+        );
+      } catch (logError) {
+        console.error("Failed to save Tally purchase PO error details:", logError);
+      }
       throw err;
     } finally {
       client.release();

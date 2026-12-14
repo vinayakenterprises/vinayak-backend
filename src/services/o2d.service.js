@@ -4874,10 +4874,6 @@ class O2dService {
 
   async getInterestNoteIssueWorkHistory(userId, page = 1, requestedPageSize = 25, search = "") {
     try {
-      // AND (
-      //       payment_status->>'collect_interest_from_client' IS NULL
-      //       OR payment_status->>'collect_interest_from_client' = 'true'
-      //     )
       const requestedPage = Number(page);
       const safePage = Number.isInteger(requestedPage) && requestedPage > 0 ? requestedPage : 1;
       const parsedPageSize = Number(requestedPageSize);
@@ -4900,9 +4896,15 @@ class O2dService {
       const limitParameter = filterValues.length + 1;
       const query = `
         SELECT * FROM public.sales_orders
-        WHERE payment_status->>'interest_note_issued_on_timestamp' IS NOT NULL AND (
-            payment_status->>'collect_interest_from_client' IS NULL
-            OR payment_status->>'collect_interest_from_client' = 'true'
+        WHERE (
+            (
+              payment_status->>'interest_note_issued_on_timestamp' IS NOT NULL
+              AND (
+                payment_status->>'collect_interest_from_client' IS NULL
+                OR payment_status->>'collect_interest_from_client' = 'true'
+              )
+            )
+            OR payment_status->>'collect_interest_from_client' = 'false'
           )
           ${searchClause}
         ORDER BY id DESC
@@ -4911,9 +4913,15 @@ class O2dService {
       const countQuery = `
         SELECT COUNT(*) AS total_items
         FROM public.sales_orders
-        WHERE payment_status->>'interest_note_issued_on_timestamp' IS NOT NULL AND (
-            payment_status->>'collect_interest_from_client' IS NULL
-            OR payment_status->>'collect_interest_from_client' = 'true'
+        WHERE (
+            (
+              payment_status->>'interest_note_issued_on_timestamp' IS NOT NULL
+              AND (
+                payment_status->>'collect_interest_from_client' IS NULL
+                OR payment_status->>'collect_interest_from_client' = 'true'
+              )
+            )
+            OR payment_status->>'collect_interest_from_client' = 'false'
           )
           ${searchClause}
       `;
@@ -7227,7 +7235,18 @@ class O2dService {
         // cn_or_dn_issue_status,
         // cn_or_dn_issue_timestamp,
         collect_interest_from_client,
+        remark,
       } = body;
+
+      if (
+        collect_interest_from_client === false &&
+        (typeof remark !== "string" || !remark.trim())
+      ) {
+        const error = new Error("A remark is required to decline the interest note.");
+        error.statusCode = 400;
+        error.isOperational = true;
+        throw error;
+      }
 
       const saleOrderInformation = await pool.query(
         `select invoice_and_dispatch, payment_status from sales_orders where id = $1`,
@@ -7399,6 +7418,9 @@ class O2dService {
 
       if (collect_interest_from_client !== undefined) {
         paymentPayload.collect_interest_from_client = collect_interest_from_client;
+        if (collect_interest_from_client === false) {
+          paymentPayload.remark = remark.trim();
+        }
       }
 
       // if (cn_or_dn_issue_status !== undefined) {
