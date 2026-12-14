@@ -4,6 +4,7 @@ import { authMiddleware } from "../middlewares/auth.middleware.js";
 import { documentUpload, vehicleAndInvoiceUpload } from "../middlewares/upload.middleware.js";
 import multer from "multer";
 import hiddenRowsRoutes from "./hiddenRows.routes.js";
+import manualEntriesRoutes from "./manualEntries.routes.js";
 
 const storage = multer.memoryStorage();
 
@@ -475,6 +476,7 @@ router.post("/save-crm-kpi-monthly-values", authMiddleware, o2dController.saveCr
 
 router.get("/sales-orders-summary", o2dController.getSalesOrdersSummary);
 router.use("/hidden-rows", hiddenRowsRoutes);
+router.use("/manual-entries", manualEntriesRoutes);
 
 router.get("/credit-debit-notes-summary", authMiddleware, o2dController.getCreditDebitNotesSummary);
 

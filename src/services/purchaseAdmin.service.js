@@ -14,6 +14,7 @@ import {
   collectReceiptDocuments,
   countDocuments,
 } from "../utils/helpers/purchaseDocuments.js";
+import { paymentSql } from "../utils/helpers/purchasePayment.js";
 import { BadRequestError, NotFoundError } from "../errors/customErrors.js";
 
 const MAX_PAGE_SIZE = 100;
@@ -57,6 +58,20 @@ END)`;
 const SENT_FOR_PO_AT = `(NULLIF(p.accounts_info->>'sent_for_po_at', ''))::timestamptz`;
 const PO_COMPLETED_AT = `((NULLIF(p.accounts_info->>'po_completed_at', ''))::timestamp AT TIME ZONE 'UTC')`;
 
+// Dropdown lists for the filter bars (vendors, buyers, materials, purities); never filtered
+const FILTER_OPTIONS_SQL = `SELECT
+     COALESCE((SELECT json_agg(json_build_object('id', v.id, 'name', v.vendor_name) ORDER BY v.vendor_name)
+       FROM vendors_data v WHERE EXISTS (SELECT 1 FROM purchases p WHERE p.vendor_id = v.id)), '[]') AS vendors,
+     COALESCE((SELECT json_agg(DISTINCT p.purchased_by) FROM purchases p
+       WHERE NULLIF(trim(p.purchased_by), '') IS NOT NULL), '[]') AS buyers,
+     COALESCE((SELECT json_agg(DISTINCT trim(p.material)) FROM purchases p
+       WHERE NULLIF(trim(p.material), '') IS NOT NULL), '[]') AS materials,
+     -- Distinct purities, lowest first (numeric values before any non-numeric text)
+     COALESCE((SELECT json_agg(x.purity ORDER BY x.num NULLS LAST, x.purity)
+       FROM (SELECT DISTINCT trim(p.purity) AS purity,
+               CASE WHEN trim(p.purity) ~ '^[0-9]+(\\.[0-9]+)?$' THEN trim(p.purity)::numeric END AS num
+             FROM purchases p WHERE NULLIF(trim(p.purity), '') IS NOT NULL) x), '[]') AS purities`;
+
 const PO_STAGE = `(CASE
   WHEN p.order_status = 'Order Complete' THEN 'Completed'
   WHEN p.accounts_info ? 'po_completed_at' AND COALESCE(agg.consignments, 0) > 0 THEN 'Receiving'
@@ -82,6 +97,44 @@ const RECEIPT_STATE = `(CASE
   WHEN ${IS_RECEIVED} THEN 'Received'
   ELSE 'Awaiting Receipt'
 END)`;
+
+// Receiving stage of a consignment, worked out from its own row and its replacement row
+// (alias rc, joined through quality_information.child_mrid). First match wins.
+// A pending CN/DN counts as Payment Stage. Rejected without replacement and Full replacements
+// are final (Order Completed); a Partial replacement goes on to Tally and payment for the kept MT.
+const RECEIPT_PAYMENT = paymentSql("m");
+const QUALITY_STATUS = `m.quality_information->>'status'`;
+const NOT_OKAY_DETAILS = `m.quality_information->'not_okay_details'`;
+const RECEIPT_STAGE = `(CASE
+  WHEN m.status = 'Dispatched' OR NOT ${IS_RECEIVED} THEN (CASE
+    WHEN ${RECEIVE_PLANNED_DATE} IS NOT NULL AND NOT ${PLANNED_DATE_SUSPECT}
+     AND ${RECEIVE_PLANNED_DATE} <= ${TODAY_IST} THEN 'Receiving Stage'
+    ELSE 'Dispatched'
+  END)
+  WHEN ${QUALITY_STATUS} IS DISTINCT FROM 'Okay' AND ${QUALITY_STATUS} IS DISTINCT FROM 'Not Okay'
+    THEN 'Receiving Completed'
+  WHEN ${QUALITY_STATUS} = 'Not Okay' AND ${NOT_OKAY_DETAILS}->>'replacement_raised' IS DISTINCT FROM 'true'
+    THEN 'Order Completed'
+  WHEN ${QUALITY_STATUS} = 'Not Okay' AND rc.quality_information->>'status' IS DISTINCT FROM 'Okay'
+   AND rc.quality_information->>'status' IS DISTINCT FROM 'Not Okay' THEN 'Quality Stage'
+  WHEN ${QUALITY_STATUS} = 'Not Okay' AND ${NOT_OKAY_DETAILS}->>'replacement_type' = 'Full' THEN 'Order Completed'
+  WHEN NOT ${HAS_TALLY_RECEIVING} THEN 'Quality Completed'
+  WHEN ${RECEIPT_PAYMENT.isPaid} THEN 'Order Completed'
+  ELSE 'Payment Stage'
+END)`;
+// Status filter values -> stage label
+const RECEIPT_STAGE_FILTERS = {
+  dispatched: "Dispatched",
+  receiving_stage: "Receiving Stage",
+  receiving_completed: "Receiving Completed",
+  quality_stage: "Quality Stage",
+  quality_completed: "Quality Completed",
+  payment_stage: "Payment Stage",
+  order_completed: "Order Completed",
+};
+// The replacement row raised for a Not Okay consignment
+const RECEIPT_REPLACEMENT_JOIN = `LEFT JOIN material_received_information rc
+  ON rc.id::text = NULLIF(m.quality_information->>'child_mrid', '')`;
 
 const toPagination = (page, pageSize, totalItems) => {
   const totalPages = Math.max(1, Math.ceil(totalItems / pageSize));
@@ -130,6 +183,29 @@ class Filters {
   }
 }
 
+/**
+ * Overview / TAT scope: POs created in [from, to] (IST dates, either end optional) with the given
+ * purity. Consignments, replacements and Tally receipts follow their PO. Returns a SQL condition
+ * on alias p ("TRUE" when nothing is set) and its positional params.
+ */
+const poScope = ({ from, to, purity } = {}) => {
+  const clauses = [];
+  const params = [];
+  if (isIsoDate(from)) {
+    params.push(from);
+    clauses.push(`${istDate("p.created_at")} >= $${params.length}::date`);
+  }
+  if (isIsoDate(to)) {
+    params.push(to);
+    clauses.push(`${istDate("p.created_at")} <= $${params.length}::date`);
+  }
+  if (typeof purity === "string" && purity.trim()) {
+    params.push(purity.trim());
+    clauses.push(`trim(p.purity) = $${params.length}`);
+  }
+  return { sql: clauses.length ? `(${clauses.join(" AND ")})` : "TRUE", params };
+};
+
 const addCommonFilters = (filters, { search, vendor_id: vendorId, purity, from, to }, { dateColumn, searchColumns }) => {
   const term = typeof search === "string" ? search.trim() : "";
   if (term) {
@@ -160,7 +236,14 @@ const runPagedQuery = async (selectSql, filters, paging, orderBy) => {
 };
 
 class PurchaseAdminService {
-  async getOverview() {
+  /** Only the filter dropdown lists (for screens that do not load the whole overview) */
+  async getFilterOptions() {
+    const { rows } = await pool.query(FILTER_OPTIONS_SQL);
+    return rows[0];
+  }
+
+  async getOverview(query = {}) {
+    const scope = poScope(query);
     const [poResult, consignmentResult, replacementResult, filterResult, materialResult] = await Promise.all([
       pool.query(
         `SELECT
@@ -171,6 +254,12 @@ class PurchaseAdminService {
            COUNT(*) FILTER (WHERE stage = 'PO Created') AS po_created,
            COUNT(*) FILTER (WHERE stage = 'Receiving') AS receiving,
            COUNT(*) FILTER (WHERE stage = 'Completed') AS completed,
+           COALESCE(SUM(quantity), 0) AS total_ordered_mt,
+           COALESCE(SUM(quantity) FILTER (WHERE stage = 'Draft'), 0) AS draft_mt,
+           COALESCE(SUM(quantity) FILTER (WHERE stage = 'Awaiting PO'), 0) AS awaiting_po_mt,
+           COALESCE(SUM(quantity) FILTER (WHERE stage = 'PO Created'), 0) AS po_created_mt,
+           COALESCE(SUM(quantity) FILTER (WHERE stage = 'Receiving'), 0) AS receiving_mt,
+           COALESCE(SUM(quantity) FILTER (WHERE stage = 'Completed'), 0) AS completed_mt,
            MIN(sent_for_po_at) FILTER (WHERE stage = 'Awaiting PO') AS oldest_awaiting_po_at,
            COALESCE(SUM(quantity) FILTER (WHERE stage <> 'Completed'), 0) AS open_ordered_mt,
            COALESCE(SUM(received_mt) FILTER (WHERE stage <> 'Completed'), 0) AS open_received_mt,
@@ -179,7 +268,9 @@ class PurchaseAdminService {
            SELECT p.quantity, agg.received_mt, ${SENT_FOR_PO_AT} AS sent_for_po_at, ${PO_STAGE} AS stage
            FROM purchases p
            ${PO_AGGREGATES}
-         ) s`
+           WHERE ${scope.sql}
+         ) s`,
+        scope.params
       ),
       pool.query(
         `SELECT
@@ -190,13 +281,24 @@ class PurchaseAdminService {
            COUNT(*) FILTER (WHERE m.quality_information->>'status' = 'Not Okay') AS quality_not_okay,
            COUNT(*) FILTER (WHERE ${HAS_TALLY_RECEIVING}) AS tally_entered,
            COUNT(*) FILTER (WHERE ${IS_RECEIVED} AND NOT ${HAS_TALLY_RECEIVING}) AS tally_awaiting,
+           COALESCE(SUM(m.material_received_qty_mt)
+             FILTER (WHERE ${IS_RECEIVED} AND m.quality_information->>'status' IS NULL), 0) AS quality_pending_mt,
+           COALESCE(SUM(m.material_received_qty_mt)
+             FILTER (WHERE m.quality_information->>'status' = 'Okay'), 0) AS quality_okay_mt,
+           COALESCE(SUM(m.material_received_qty_mt)
+             FILTER (WHERE m.quality_information->>'status' = 'Not Okay'), 0) AS quality_not_okay_mt,
+           COALESCE(SUM(m.material_received_qty_mt) FILTER (WHERE ${HAS_TALLY_RECEIVING}), 0) AS tally_entered_mt,
+           COALESCE(SUM(m.material_received_qty_mt)
+             FILTER (WHERE ${IS_RECEIVED} AND NOT ${HAS_TALLY_RECEIVING}), 0) AS tally_awaiting_mt,
            COALESCE(SUM(${TALLY_AMOUNT}), 0) AS tally_amount,
            COALESCE(SUM(${jsonNumber(`${TALLY_CN_DN}->>'credit_debit_note_amount'`)})
              FILTER (WHERE ${TALLY_CN_DN}->>'document_type' ILIKE 'credit%'), 0) AS tally_credit_notes,
            COALESCE(SUM(${jsonNumber(`${TALLY_CN_DN}->>'credit_debit_note_amount'`)})
              FILTER (WHERE ${TALLY_CN_DN}->>'document_type' ILIKE 'debit%'), 0) AS tally_debit_notes
          FROM material_received_information m
-         WHERE ${IS_CONSIGNMENT}`
+         LEFT JOIN purchases p ON p.id = m.purchase_id
+         WHERE ${IS_CONSIGNMENT} AND ${scope.sql}`,
+        scope.params
       ),
       pool.query(
         `SELECT
@@ -208,23 +310,12 @@ class PurchaseAdminService {
            SELECT ${REPLACEMENT_STATE} AS state, ${REPLACEMENT_OVERDUE} AS overdue,
                   m.material_received_qty_mt AS qty
            FROM material_received_information m
-           WHERE m.status = 'Replacement'
-         ) r`
+           LEFT JOIN purchases p ON p.id = m.purchase_id
+           WHERE m.status = 'Replacement' AND ${scope.sql}
+         ) r`,
+        scope.params
       ),
-      pool.query(
-        `SELECT
-           COALESCE((SELECT json_agg(json_build_object('id', v.id, 'name', v.vendor_name) ORDER BY v.vendor_name)
-             FROM vendors_data v WHERE EXISTS (SELECT 1 FROM purchases p WHERE p.vendor_id = v.id)), '[]') AS vendors,
-           COALESCE((SELECT json_agg(DISTINCT p.purchased_by) FROM purchases p
-             WHERE NULLIF(trim(p.purchased_by), '') IS NOT NULL), '[]') AS buyers,
-           COALESCE((SELECT json_agg(DISTINCT trim(p.material)) FROM purchases p
-             WHERE NULLIF(trim(p.material), '') IS NOT NULL), '[]') AS materials,
-           -- Distinct purities, lowest first (numeric values before any non-numeric text)
-           COALESCE((SELECT json_agg(x.purity ORDER BY x.num NULLS LAST, x.purity)
-             FROM (SELECT DISTINCT trim(p.purity) AS purity,
-                     CASE WHEN trim(p.purity) ~ '^[0-9]+(\\.[0-9]+)?$' THEN trim(p.purity)::numeric END AS num
-                   FROM purchases p WHERE NULLIF(trim(p.purity), '') IS NOT NULL) x), '[]') AS purities`
-      ),
+      pool.query(FILTER_OPTIONS_SQL),
       // Same rules as open_pending_mt, split by material: the rows add up to the card's total
       pool.query(
         `SELECT
@@ -238,11 +329,13 @@ class PurchaseAdminService {
                   p.quantity, agg.received_mt, ${PO_STAGE} AS stage
            FROM purchases p
            ${PO_AGGREGATES}
+           WHERE ${scope.sql}
          ) s
          WHERE stage <> 'Completed'
          GROUP BY material
          HAVING SUM(GREATEST(quantity - received_mt, 0)) > 0
-         ORDER BY pending_mt DESC, material ASC`
+         ORDER BY pending_mt DESC, material ASC`,
+        scope.params
       ),
     ]);
 
@@ -254,6 +347,7 @@ class PurchaseAdminService {
     return {
       purchase_orders: {
         total: n(po.total_pos),
+        total_ordered_mt: n(po.total_ordered_mt),
         open: n(po.open_pos),
         open_ordered_mt: n(po.open_ordered_mt),
         open_received_mt: n(po.open_received_mt),
@@ -273,6 +367,14 @@ class PurchaseAdminService {
           receiving: n(po.receiving),
           completed: n(po.completed),
         },
+        // Ordered MT of the POs in each stage
+        stages_mt: {
+          draft: n(po.draft_mt),
+          awaiting_po: n(po.awaiting_po_mt),
+          po_created: n(po.po_created_mt),
+          receiving: n(po.receiving_mt),
+          completed: n(po.completed_mt),
+        },
       },
       consignments: {
         in_transit_count: n(consignment.in_transit_count),
@@ -280,6 +382,9 @@ class PurchaseAdminService {
         quality_pending: n(consignment.quality_pending),
         quality_okay: n(consignment.quality_okay),
         quality_not_okay: n(consignment.quality_not_okay),
+        quality_pending_mt: n(consignment.quality_pending_mt),
+        quality_okay_mt: n(consignment.quality_okay_mt),
+        quality_not_okay_mt: n(consignment.quality_not_okay_mt),
       },
       replacements: {
         total: n(replacement.total),
@@ -290,6 +395,8 @@ class PurchaseAdminService {
       tally: {
         entered: n(consignment.tally_entered),
         awaiting: n(consignment.tally_awaiting),
+        entered_mt: n(consignment.tally_entered_mt),
+        awaiting_mt: n(consignment.tally_awaiting_mt),
         amount: n(consignment.tally_amount),
         credit_notes: n(consignment.tally_credit_notes),
         debit_notes: n(consignment.tally_debit_notes),
@@ -366,6 +473,10 @@ class PurchaseAdminService {
 
     if (query.state === "in_transit") filters.add("m.status = 'Dispatched'");
     else if (query.state === "received") filters.add(IS_RECEIVED);
+    else if (RECEIPT_STAGE_FILTERS[query.state]) {
+      // The stage reads the replacement row, so this filter needs that join (added in the query below)
+      filters.add(`${RECEIPT_STAGE} = :v`, RECEIPT_STAGE_FILTERS[query.state]);
+    }
 
     if (query.quality === "pending") filters.add(`${IS_RECEIVED} AND m.quality_information->>'status' IS NULL`);
     else if (query.quality === "okay") filters.add("m.quality_information->>'status' = 'Okay'");
@@ -381,6 +492,7 @@ class PurchaseAdminService {
         to_char(${RECEIVE_PLANNED_DATE}, 'YYYY-MM-DD') AS po_material_receive_date,
         p.accounts_info->'po_information_from_tally'->>'orderno' AS po_order_no,
         ${RECEIPT_STATE} AS receipt_state,
+        ${RECEIPT_STAGE} AS receipt_stage,
         m.quality_information->>'status' AS quality_status,
         ${PLANNED_DATE_SUSPECT} AS planned_date_suspect,
         ${LATE_DAYS} AS late_days,
@@ -388,6 +500,7 @@ class PurchaseAdminService {
       FROM material_received_information m
       JOIN purchases p ON p.id = m.purchase_id
       LEFT JOIN vendors_data v ON v.id = p.vendor_id
+      ${RECEIPT_REPLACEMENT_JOIN}
       ${filters.where}`;
 
     return runPagedQuery(selectSql, filters, paging, "ORDER BY created_at DESC, id DESC");
@@ -502,31 +615,40 @@ class PurchaseAdminService {
    * The few fields each TAT needs, for every PO / consignment / replacement, so the dashboard
    * counts on time vs late with the same working-hours rules as the tables (purchaseTats.js).
    */
-  async getTatInputs() {
+  async getTatInputs(query = {}) {
+    const scope = poScope(query);
     const [poResult, consignmentResult, replacementResult] = await Promise.all([
       pool.query(
-        `SELECT p.id, p.created_at, ${SENT_FOR_PO_AT} AS sent_for_po_at, ${PO_COMPLETED_AT} AS po_completed_at
-         FROM purchases p`
+        `SELECT p.id, p.created_at, ${SENT_FOR_PO_AT} AS sent_for_po_at, ${PO_COMPLETED_AT} AS po_completed_at,
+                p.quantity AS qty
+         FROM purchases p
+         WHERE ${scope.sql}`,
+        scope.params
       ),
       pool.query(
         `SELECT m.id, m.purchase_id, m.status, m.material_received_actual_date,
+                COALESCE(m.material_received_qty_mt, m.dispatched_quantity) AS qty,
                 p.created_at AS po_created_at,
                 to_char(${RECEIVE_PLANNED_DATE}, 'YYYY-MM-DD') AS po_material_receive_date,
                 m.quality_information->>'status' AS quality_status,
                 m.quality_information->>'status_updated_at' AS quality_updated_at
          FROM material_received_information m
          JOIN purchases p ON p.id = m.purchase_id
-         WHERE ${IS_CONSIGNMENT}`
+         WHERE ${IS_CONSIGNMENT} AND ${scope.sql}`,
+        scope.params
       ),
       pool.query(
         `SELECT m.id, m.purchase_id, m.material_received_actual_date,
+                m.material_received_qty_mt AS qty,
                 ${REPLACEMENT_PLANNED_DATE} AS planned_date,
                 m.replacement_material_information->'inhouse_replacement_info'->>'material_receive_date_actual'
                   AS inhouse_received_at,
                 m.quality_information->>'status' AS quality_status,
                 m.quality_information->>'status_updated_at' AS quality_updated_at
          FROM material_received_information m
-         WHERE m.status = 'Replacement'`
+         LEFT JOIN purchases p ON p.id = m.purchase_id
+         WHERE m.status = 'Replacement' AND ${scope.sql}`,
+        scope.params
       ),
     ]);
     return {

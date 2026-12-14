@@ -638,7 +638,6 @@ class O2dService {
         inputArray = [];
       }
 
-
       const query = `
       SELECT
         c.*,
@@ -3683,6 +3682,7 @@ class O2dService {
           planned_payment_date: week || row.planned_payment_date,
           payment_done_at: row.payment_done_at || null,
           payment_status: row.payment_status ?? row.is_collected,
+          actual_dispatch_date: row.actual_dispatch_date || null,
           ...(originalPlanDate && {
             is_carry_forward: true,
             original_plan_date: originalPlanDate,
