@@ -20,7 +20,7 @@ class PurchaseAdminController {
 
   getOverview = async (req, res, next) => {
     try {
-      const data = await purchaseAdminService.getOverview();
+      const data = await purchaseAdminService.getOverview(req.query || {});
       return res.status(200).json({ status: "success", data });
     } catch (error) {
       next(error);
@@ -29,7 +29,7 @@ class PurchaseAdminController {
 
   getTatInputs = async (req, res, next) => {
     try {
-      const data = await purchaseAdminService.getTatInputs();
+      const data = await purchaseAdminService.getTatInputs(req.query || {});
       return res.status(200).json({ status: "success", data });
     } catch (error) {
       next(error);

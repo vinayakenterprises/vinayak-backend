@@ -130,6 +130,29 @@ class Filters {
   }
 }
 
+/**
+ * Overview / TAT scope: POs created in [from, to] (IST dates, either end optional) with the given
+ * purity. Consignments, replacements and Tally receipts follow their PO. Returns a SQL condition
+ * on alias p ("TRUE" when nothing is set) and its positional params.
+ */
+const poScope = ({ from, to, purity } = {}) => {
+  const clauses = [];
+  const params = [];
+  if (isIsoDate(from)) {
+    params.push(from);
+    clauses.push(`${istDate("p.created_at")} >= $${params.length}::date`);
+  }
+  if (isIsoDate(to)) {
+    params.push(to);
+    clauses.push(`${istDate("p.created_at")} <= $${params.length}::date`);
+  }
+  if (typeof purity === "string" && purity.trim()) {
+    params.push(purity.trim());
+    clauses.push(`trim(p.purity) = $${params.length}`);
+  }
+  return { sql: clauses.length ? `(${clauses.join(" AND ")})` : "TRUE", params };
+};
+
 const addCommonFilters = (filters, { search, vendor_id: vendorId, purity, from, to }, { dateColumn, searchColumns }) => {
   const term = typeof search === "string" ? search.trim() : "";
   if (term) {
@@ -160,7 +183,8 @@ const runPagedQuery = async (selectSql, filters, paging, orderBy) => {
 };
 
 class PurchaseAdminService {
-  async getOverview() {
+  async getOverview(query = {}) {
+    const scope = poScope(query);
     const [poResult, consignmentResult, replacementResult, filterResult, materialResult] = await Promise.all([
       pool.query(
         `SELECT
@@ -179,7 +203,9 @@ class PurchaseAdminService {
            SELECT p.quantity, agg.received_mt, ${SENT_FOR_PO_AT} AS sent_for_po_at, ${PO_STAGE} AS stage
            FROM purchases p
            ${PO_AGGREGATES}
-         ) s`
+           WHERE ${scope.sql}
+         ) s`,
+        scope.params
       ),
       pool.query(
         `SELECT
@@ -196,7 +222,9 @@ class PurchaseAdminService {
            COALESCE(SUM(${jsonNumber(`${TALLY_CN_DN}->>'credit_debit_note_amount'`)})
              FILTER (WHERE ${TALLY_CN_DN}->>'document_type' ILIKE 'debit%'), 0) AS tally_debit_notes
          FROM material_received_information m
-         WHERE ${IS_CONSIGNMENT}`
+         LEFT JOIN purchases p ON p.id = m.purchase_id
+         WHERE ${IS_CONSIGNMENT} AND ${scope.sql}`,
+        scope.params
       ),
       pool.query(
         `SELECT
@@ -208,8 +236,10 @@ class PurchaseAdminService {
            SELECT ${REPLACEMENT_STATE} AS state, ${REPLACEMENT_OVERDUE} AS overdue,
                   m.material_received_qty_mt AS qty
            FROM material_received_information m
-           WHERE m.status = 'Replacement'
-         ) r`
+           LEFT JOIN purchases p ON p.id = m.purchase_id
+           WHERE m.status = 'Replacement' AND ${scope.sql}
+         ) r`,
+        scope.params
       ),
       pool.query(
         `SELECT
@@ -238,11 +268,13 @@ class PurchaseAdminService {
                   p.quantity, agg.received_mt, ${PO_STAGE} AS stage
            FROM purchases p
            ${PO_AGGREGATES}
+           WHERE ${scope.sql}
          ) s
          WHERE stage <> 'Completed'
          GROUP BY material
          HAVING SUM(GREATEST(quantity - received_mt, 0)) > 0
-         ORDER BY pending_mt DESC, material ASC`
+         ORDER BY pending_mt DESC, material ASC`,
+        scope.params
       ),
     ]);
 
@@ -502,11 +534,14 @@ class PurchaseAdminService {
    * The few fields each TAT needs, for every PO / consignment / replacement, so the dashboard
    * counts on time vs late with the same working-hours rules as the tables (purchaseTats.js).
    */
-  async getTatInputs() {
+  async getTatInputs(query = {}) {
+    const scope = poScope(query);
     const [poResult, consignmentResult, replacementResult] = await Promise.all([
       pool.query(
         `SELECT p.id, p.created_at, ${SENT_FOR_PO_AT} AS sent_for_po_at, ${PO_COMPLETED_AT} AS po_completed_at
-         FROM purchases p`
+         FROM purchases p
+         WHERE ${scope.sql}`,
+        scope.params
       ),
       pool.query(
         `SELECT m.id, m.purchase_id, m.status, m.material_received_actual_date,
@@ -516,7 +551,8 @@ class PurchaseAdminService {
                 m.quality_information->>'status_updated_at' AS quality_updated_at
          FROM material_received_information m
          JOIN purchases p ON p.id = m.purchase_id
-         WHERE ${IS_CONSIGNMENT}`
+         WHERE ${IS_CONSIGNMENT} AND ${scope.sql}`,
+        scope.params
       ),
       pool.query(
         `SELECT m.id, m.purchase_id, m.material_received_actual_date,
@@ -526,7 +562,9 @@ class PurchaseAdminService {
                 m.quality_information->>'status' AS quality_status,
                 m.quality_information->>'status_updated_at' AS quality_updated_at
          FROM material_received_information m
-         WHERE m.status = 'Replacement'`
+         LEFT JOIN purchases p ON p.id = m.purchase_id
+         WHERE m.status = 'Replacement' AND ${scope.sql}`,
+        scope.params
       ),
     ]);
     return {
