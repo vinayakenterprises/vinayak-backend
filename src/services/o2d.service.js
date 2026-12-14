@@ -29,7 +29,6 @@ import {
 import uploadFileToS3 from "../utils/helpers/uploadSOToS3.js";
 import { ALL_ORDERS_CTE, HISTORICAL_JSON } from "../utils/performance-dashboard-helper.js";
 
-
 // Turns an amount from Tally ("1,23,456.00", 123456 or "123456") into a number.
 // Returns null when the value is empty or not a number.
 const parseAmount = (value) => {
@@ -39,6 +38,62 @@ const parseAmount = (value) => {
   const amount = Number(String(value).replace(/,/g, "").trim());
   return Number.isFinite(amount) ? amount : null;
 };
+
+// ---------------------------------------------------------------------------
+// O2D payment planned date / due date (sales orders only; not used by Purchase)
+//
+//   due date = invoice date + 11 calendar days + days the complaint was open
+//   (Sundays and holidays count.)
+//   e.g. invoice 23 Nov, complaint opened 24 Nov and closed 26 Nov (2 days)
+//        -> 23 Nov + 11 + 2 = 6 Dec
+//   No complaint: invoice date + 11.
+//   Several complaints: open days = earliest opened date to latest closed date.
+//   A complaint still open: no due date yet (NULL); the order is hidden from
+//   the Overdue Summary until the complaint is closed.
+//   Dates are compared as IST calendar dates; complaint_closed_at is stored in UTC.
+//
+// The frontend has the same rule in getPaymentPlannedDate (utils/helper-functions.js).
+// ---------------------------------------------------------------------------
+const PAYMENT_TAT_DAYS = 11;
+
+// SQL: UTC timestamp column -> IST calendar date
+const istDateSql = (columnSql) => `((${columnSql})::timestamptz AT TIME ZONE 'Asia/Kolkata')::date`;
+
+// SQL for the invoice date stored by Tally on a sales order (date or timestamp -> IST date)
+const SO_INVOICE_DATE_SQL = (soAlias = "so") => `(
+  CASE
+    WHEN NULLIF(BTRIM(${soAlias}.invoice_and_dispatch->>'actual_dispatch_date'), '') IS NULL THEN NULL
+    WHEN LENGTH(BTRIM(${soAlias}.invoice_and_dispatch->>'actual_dispatch_date')) <= 10
+      THEN (${soAlias}.invoice_and_dispatch->>'actual_dispatch_date')::date
+    ELSE ((${soAlias}.invoice_and_dispatch->>'actual_dispatch_date')::timestamp AT TIME ZONE 'UTC' AT TIME ZONE 'Asia/Kolkata')::date
+  END
+)`;
+
+/**
+ * SQL expression (type date) for the payment planned date / due date of one order.
+ * @param {string} invoiceDateSql - SQL giving the invoice date (date)
+ * @param {string} saleOrderIdSql - SQL giving the sales order id
+ */
+const paymentPlannedDateSql = (invoiceDateSql, saleOrderIdSql) => `(
+  SELECT CASE
+    WHEN invoice_base.invoice_date IS NULL THEN NULL
+    WHEN complaint_pause.has_open_complaint THEN NULL
+    ELSE invoice_base.invoice_date + ${PAYMENT_TAT_DAYS} + COALESCE(complaint_pause.open_days, 0)
+  END
+  FROM (SELECT (${invoiceDateSql})::date AS invoice_date) invoice_base
+  CROSS JOIN LATERAL (
+    SELECT
+      BOOL_OR(pc.complaint_status IS DISTINCT FROM 'Closed') AS has_open_complaint,
+      GREATEST(
+        0,
+        MAX(${istDateSql("COALESCE(pc.complaint_closed_at, pc.updated_at)")})
+          - MIN(${istDateSql("pc.created_at")})
+      ) AS open_days
+    FROM public.complaint_info pc
+    WHERE pc.sale_order_id = (${saleOrderIdSql})
+  ) complaint_pause
+)`;
+
 const emailDateTimeFormatter = new Intl.DateTimeFormat("en-IN", {
   timeZone: "Asia/Kolkata",
   day: "2-digit",
@@ -583,7 +638,6 @@ class O2dService {
         inputArray = [];
       }
 
-      const isMittaluCompany = (process.env.COMPANY_NAME || "").trim() === "Mittalu Pvt Ltd";
 
       const query = `
       SELECT
@@ -606,34 +660,13 @@ class O2dService {
                 'quantity_mt', so.quantity_mt,
                 'expected_delivery_date', so.delivery_date::date,
                 'due_date', (
-                        SELECT MIN(
-                          CASE
-                            WHEN ci.complaint_status = 'Closed' AND ci.updated_at IS NOT NULL
-                              THEN GREATEST(
-                                source_date.base_date + 10,
-                                ci.updated_at::date + 10
-                              )
-                            ELSE source_date.base_date + 10
-                          END
-                        )
+                        -- Payment planned date: invoice date + 11 days + days the complaint was open
+                        SELECT MIN(${paymentPlannedDateSql("osr.invoice_date::date", "osr.sale_order_id")})
                         FROM overdue_summary_report osr
-                        LEFT JOIN complaint_info ci
-                          ON ci.sale_order_id = osr.sale_order_id
-                        CROSS JOIN LATERAL (
-                          SELECT CASE
-                            WHEN ${isMittaluCompany ? "TRUE" : "FALSE"}
-                              THEN NULLIF(so.receiving_details ->> 'completion_timestamp', '')::date
-                            ELSE osr.invoice_date::date
-                          END AS base_date
-                        ) source_date
                         WHERE osr.sale_order_id = so.id
                           AND osr.is_deleted = false
                           AND osr.is_collected = false
-                          AND source_date.base_date IS NOT NULL
-                          AND (
-                            ci.sale_order_id IS NULL
-                            OR ci.complaint_status = 'Closed'
-                          )
+                          AND osr.invoice_date IS NOT NULL
                       )
               )
               ORDER BY so.delivery_date NULLS LAST, so.id
@@ -2894,6 +2927,9 @@ class O2dService {
         ]
       );
 
+      // An open complaint hides the order from the Overdue Summary: refresh open pages
+      broadcast("overdue_summary_updated", { sale_order_id: Number(saleOrderId) || saleOrderId });
+
       return rows[0];
     } catch (error) {
       console.error("Error in createComplaintForSaleOrder:", error);
@@ -3302,7 +3338,13 @@ class O2dService {
       const query = `
         UPDATE public.complaint_info
         SET call_action = COALESCE(call_action, '{}'::jsonb) || $2::jsonb,
-            complaint_status = COALESCE($4, complaint_status), 
+            complaint_status = COALESCE($4, complaint_status),
+            -- complaint_closed_at follows the status: set when it becomes Closed, cleared if reopened
+            complaint_closed_at = CASE
+              WHEN $4::text IS NULL THEN complaint_closed_at
+              WHEN $4::text = 'Closed' THEN COALESCE(complaint_closed_at, now())
+              ELSE NULL
+            END,
             updated_at = now(),
             updated_by = $1
         WHERE complaint_id = $3
@@ -3586,9 +3628,9 @@ class O2dService {
             so.created_at,
             osr.invoice_no,
             osr.invoice_date::date::text AS invoice_date,
-            (osr.invoice_date::date + 11)::text AS planned_payment_date,
-            (date_trunc('week', osr.invoice_date::date + 11))::date::text AS bucket_week_start,
-            (date_trunc('week', osr.invoice_date::date + 11) + INTERVAL '6 days')::date::text AS bucket_week_end,
+            planned.planned_payment_date::text AS planned_payment_date,
+            (date_trunc('week', planned.planned_payment_date))::date::text AS bucket_week_start,
+            (date_trunc('week', planned.planned_payment_date) + INTERVAL '6 days')::date::text AS bucket_week_end,
             osr.balance AS pending_balance,
             osr.is_collected,
             so.payment_status->>'payment_done_at' AS payment_done_at,
@@ -3598,17 +3640,22 @@ class O2dService {
             ON so.invoice_and_dispatch->'invoices' @> jsonb_build_array(
               jsonb_build_object('invoice', osr.invoice_no)
             )
+          -- Payment planned date: invoice date + 11 days + days the complaint was open
+          CROSS JOIN LATERAL (
+            SELECT ${paymentPlannedDateSql("osr.invoice_date::date", "so.id")} AS planned_payment_date
+          ) planned
           WHERE osr.is_deleted = false
             AND osr.is_deleted = false
             AND osr.invoice_date IS NOT NULL
+            AND planned.planned_payment_date IS NOT NULL
             AND LOWER(BTRIM(COALESCE(so.rod_size, ''))) <> 'dross'
             AND COALESCE(BTRIM(so.dispatch_info->>'dispatch_type'), '') <> 'Order Cancel'
             AND (
-              ((osr.invoice_date::date + 11) BETWEEN $1::date AND $2::date)
+              (planned.planned_payment_date BETWEEN $1::date AND $2::date)
               OR
               (
                 $3::boolean = true
-                AND (osr.invoice_date::date + 11) < $1::date
+                AND planned.planned_payment_date < $1::date
                 AND NULLIF(BTRIM(so.payment_status->>'payment_done_at'), '') IS NULL
                 AND COALESCE(BTRIM(so.payment_status->>'payment_status'), '') <> 'true'
               )
@@ -3687,8 +3734,10 @@ class O2dService {
         client_name,
         created_at,
         payment_status->>'payment_done_at' AS payment_done_at,
-        invoice_and_dispatch->>'actual_dispatch_date' AS actual_dispatch_date
-      FROM public.sales_orders
+        invoice_and_dispatch->>'actual_dispatch_date' AS actual_dispatch_date,
+        -- Payment planned date: invoice date + 11 days + days the complaint was open
+        (${paymentPlannedDateSql(SO_INVOICE_DATE_SQL("so"), "so.id")})::text AS planned_payment_date
+      FROM public.sales_orders so
       WHERE NULLIF(
         BTRIM(payment_status->>'payment_done_at'),
         ''
@@ -3709,22 +3758,9 @@ class O2dService {
           throw new Error(`Invalid payment_done_at for sales order ${row.order_id}.`);
         }
 
-        let plannedPaymentDate = null;
-        let onTime = false;
-
-        if (row.actual_dispatch_date) {
-          const plannedDeadline = addWorkingHours(row.actual_dispatch_date, 99);
-
-          if (!plannedDeadline) {
-            throw new Error(
-              `Could not calculate the planned payment deadline for sales order ${row.order_id}.`
-            );
-          }
-
-          plannedPaymentDate = getISTComponents(plannedDeadline)?.dateString || null;
-
-          onTime = paymentDate.rawDate <= plannedDeadline;
-        }
+        // On time = paid on or before the planned date (IST calendar date)
+        const plannedPaymentDate = row.planned_payment_date || null;
+        const onTime = Boolean(plannedPaymentDate) && paymentDate.dateString <= plannedPaymentDate;
 
         const date = paymentDate.dateString;
 
@@ -4773,6 +4809,12 @@ class O2dService {
       const query = `
         UPDATE public.complaint_info
         SET complaint_status = 'Closed',
+            -- When the complaint was closed (stored in UTC). Keep the first closing
+            -- time if it is closed again without being reopened.
+            complaint_closed_at = CASE
+              WHEN complaint_status = 'Closed' THEN COALESCE(complaint_closed_at, now())
+              ELSE now()
+            END,
             updated_at = now(),
             updated_by = $1
         WHERE complaint_id = $2
@@ -4782,6 +4824,11 @@ class O2dService {
       const values = [userId, complaint_id];
 
       const { rows } = await pool.query(query, values);
+
+      // Closing shows the order again in the Overdue Summary with its new due date
+      if (rows.length) {
+        broadcast("overdue_summary_updated", { sale_order_id: rows[0].sale_order_id });
+      }
 
       return rows.length ? rows[0] : null;
     } catch (error) {
@@ -5173,8 +5220,11 @@ class O2dService {
       const limitParameter = filterValues.length + 1;
       const offsetParameter = filterValues.length + 2;
       const ordersQuery = `
-        SELECT *
-        FROM sales_orders${whereClause}
+        SELECT
+          so.*,
+          -- Payment planned date: invoice date + 11 days + days the complaint was open
+          (${paymentPlannedDateSql(SO_INVOICE_DATE_SQL("so"), "so.id")})::text AS planned_payment_date
+        FROM sales_orders so${whereClause}
         ORDER BY created_at DESC NULLS LAST, id DESC
         LIMIT $${limitParameter} OFFSET $${offsetParameter}
       `;
@@ -5214,7 +5264,9 @@ class O2dService {
             osr.*,
             ci.complaint_status,
             ci.updated_at,
-            so.receiving_details ->> 'completion_timestamp' AS receiving_completion_timestamp
+            so.receiving_details ->> 'completion_timestamp' AS receiving_completion_timestamp,
+            -- Due date: invoice date + 11 days + days the complaint was open
+            (${paymentPlannedDateSql("osr.invoice_date::date", "osr.sale_order_id")})::text AS planned_payment_date
           FROM overdue_summary_report osr
           LEFT JOIN complaint_info ci
             ON osr.sale_order_id = ci.sale_order_id
@@ -5223,9 +5275,12 @@ class O2dService {
           WHERE osr.is_deleted = false
             AND osr.is_collected = false
             AND LOWER(BTRIM(COALESCE(so.dispatch_type, ''))) <> 'advance'
-            AND (
-              ci.sale_order_id IS NULL
-              OR ci.complaint_status = 'Closed'
+            -- Hide the order while any of its complaints is still open
+            AND NOT EXISTS (
+              SELECT 1
+              FROM complaint_info open_ci
+              WHERE open_ci.sale_order_id = osr.sale_order_id
+                AND open_ci.complaint_status IS DISTINCT FROM 'Closed'
             )
           ORDER BY
             COALESCE(
@@ -8665,18 +8720,22 @@ class O2dService {
           so.*,
           osr.invoice_no,
           osr.invoice_date::date AS invoice_date,
-          (osr.invoice_date::date + 11)::text AS planned_payment_date,
+          planned.planned_payment_date::text AS planned_payment_date,
           osr.balance AS pending_balance,
           osr.is_collected
         FROM public.overdue_summary_report osr
         INNER JOIN public.sales_orders so
           ON osr.sale_order_id = so.id
+        -- Payment planned date: invoice date + 11 days + days the complaint was open
+        CROSS JOIN LATERAL (
+          SELECT ${paymentPlannedDateSql("osr.invoice_date::date", "osr.sale_order_id")} AS planned_payment_date
+        ) planned
         WHERE osr.is_collected = false
           AND osr.is_deleted = false
           AND osr.invoice_no IS NOT NULL
           AND BTRIM(osr.invoice_no::text) <> ''
           AND osr.invoice_date IS NOT NULL
-          AND (osr.invoice_date::date + 11) <= (NOW() AT TIME ZONE 'Asia/Kolkata')::date
+          AND planned.planned_payment_date <= (NOW() AT TIME ZONE 'Asia/Kolkata')::date
           AND LOWER(BTRIM(COALESCE(so.dispatch_type, ''))) <> 'advance'
           AND LOWER(BTRIM(COALESCE(so.rod_size, ''))) <> 'dross'
           AND COALESCE(BTRIM(so.dispatch_info->>'dispatch_type'), '') <> 'Order Cancel'
@@ -8713,8 +8772,8 @@ class O2dService {
             
             (NULLIF(BTRIM(so.vehicle_arrangement->>'actual_deliver_date'), '')::timestamptz
               AT TIME ZONE 'Asia/Kolkata') AS actual_deliver_date,
-            ((NULLIF(BTRIM(so.vehicle_arrangement->>'actual_deliver_date'), '')::timestamptz
-              + INTERVAL '10 days') AT TIME ZONE 'Asia/Kolkata') AS planned_payment_date,
+            -- Payment planned date: invoice date + 11 days + days the complaint was open
+            (${paymentPlannedDateSql(SO_INVOICE_DATE_SQL("so"), "so.id")})::text AS planned_payment_date,
             (NULLIF(BTRIM(so.payment_status->>'payment_done_at'), '')::timestamptz
               AT TIME ZONE 'Asia/Kolkata') AS actual_payment_date
           FROM public.sales_orders so
@@ -8727,7 +8786,7 @@ class O2dService {
                 AND osr.is_collected = false
             ) balance_summary ON TRUE
 
-          WHERE NULLIF(BTRIM(so.vehicle_arrangement->>'actual_deliver_date'), '') IS NOT NULL
+          WHERE NULLIF(BTRIM(so.invoice_and_dispatch->>'actual_dispatch_date'), '') IS NOT NULL
             AND NULLIF(BTRIM(so.payment_status->>'payment_done_at'), '') IS NOT NULL
             AND so.payment_status->>'payment_status' = 'true'
             AND LOWER(BTRIM(COALESCE(so.rod_size, ''))) <> 'dross'
@@ -8738,7 +8797,9 @@ class O2dService {
         SELECT *
         FROM normalized_payments
         WHERE actual_payment_date::date <= $1::date
-          AND planned_payment_date < actual_payment_date
+          AND planned_payment_date IS NOT NULL
+          -- Late = paid after the planned date (calendar date in IST)
+          AND actual_payment_date::date > planned_payment_date::date
         ORDER BY planned_payment_date ASC, id ASC;
       `;
 
