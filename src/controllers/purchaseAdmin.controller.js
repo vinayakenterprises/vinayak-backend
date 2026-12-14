@@ -4,6 +4,7 @@ import purchaseAdminService from "../services/purchaseAdmin.service.js";
 export const ADMIN_ACCESS = [
   { role: "admin", department: "admin" },
   { role: "md", department: "management" },
+  { role: "executive assistant", department: "admin" },
 ];
 // Purchase Executive: the Purchase Orders and Material Receiving tabs of their console
 export const PURCHASE_EXECUTIVE_ACCESS = [{ role: "purchase executive", department: "purchase" }];
@@ -15,9 +16,13 @@ class PurchaseAdminController {
     (req, res, next) => {
       const role = String(req.user?.role || "").toLowerCase();
       const department = String(req.user?.department || "").toLowerCase();
-      const allowed = accessLists.flat().some((a) => a.role === role && a.department === department);
+      const allowed = accessLists
+        .flat()
+        .some((a) => a.role === role && a.department === department);
       if (!allowed) {
-        return res.status(403).json({ status: "fail", message: "You do not have access to this report" });
+        return res
+          .status(403)
+          .json({ status: "fail", message: "You do not have access to this report" });
       }
       return next();
     };
