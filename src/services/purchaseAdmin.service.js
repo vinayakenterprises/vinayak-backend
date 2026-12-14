@@ -14,6 +14,7 @@ import {
   collectReceiptDocuments,
   countDocuments,
 } from "../utils/helpers/purchaseDocuments.js";
+import { paymentSql } from "../utils/helpers/purchasePayment.js";
 import { BadRequestError, NotFoundError } from "../errors/customErrors.js";
 
 const MAX_PAGE_SIZE = 100;
@@ -96,6 +97,44 @@ const RECEIPT_STATE = `(CASE
   WHEN ${IS_RECEIVED} THEN 'Received'
   ELSE 'Awaiting Receipt'
 END)`;
+
+// Receiving stage of a consignment, worked out from its own row and its replacement row
+// (alias rc, joined through quality_information.child_mrid). First match wins.
+// A pending CN/DN counts as Payment Stage. Rejected without replacement and Full replacements
+// are final (Order Completed); a Partial replacement goes on to Tally and payment for the kept MT.
+const RECEIPT_PAYMENT = paymentSql("m");
+const QUALITY_STATUS = `m.quality_information->>'status'`;
+const NOT_OKAY_DETAILS = `m.quality_information->'not_okay_details'`;
+const RECEIPT_STAGE = `(CASE
+  WHEN m.status = 'Dispatched' OR NOT ${IS_RECEIVED} THEN (CASE
+    WHEN ${RECEIVE_PLANNED_DATE} IS NOT NULL AND NOT ${PLANNED_DATE_SUSPECT}
+     AND ${RECEIVE_PLANNED_DATE} <= ${TODAY_IST} THEN 'Receiving Stage'
+    ELSE 'Dispatched'
+  END)
+  WHEN ${QUALITY_STATUS} IS DISTINCT FROM 'Okay' AND ${QUALITY_STATUS} IS DISTINCT FROM 'Not Okay'
+    THEN 'Receiving Completed'
+  WHEN ${QUALITY_STATUS} = 'Not Okay' AND ${NOT_OKAY_DETAILS}->>'replacement_raised' IS DISTINCT FROM 'true'
+    THEN 'Order Completed'
+  WHEN ${QUALITY_STATUS} = 'Not Okay' AND rc.quality_information->>'status' IS DISTINCT FROM 'Okay'
+   AND rc.quality_information->>'status' IS DISTINCT FROM 'Not Okay' THEN 'Quality Stage'
+  WHEN ${QUALITY_STATUS} = 'Not Okay' AND ${NOT_OKAY_DETAILS}->>'replacement_type' = 'Full' THEN 'Order Completed'
+  WHEN NOT ${HAS_TALLY_RECEIVING} THEN 'Quality Completed'
+  WHEN ${RECEIPT_PAYMENT.isPaid} THEN 'Order Completed'
+  ELSE 'Payment Stage'
+END)`;
+// Status filter values -> stage label
+const RECEIPT_STAGE_FILTERS = {
+  dispatched: "Dispatched",
+  receiving_stage: "Receiving Stage",
+  receiving_completed: "Receiving Completed",
+  quality_stage: "Quality Stage",
+  quality_completed: "Quality Completed",
+  payment_stage: "Payment Stage",
+  order_completed: "Order Completed",
+};
+// The replacement row raised for a Not Okay consignment
+const RECEIPT_REPLACEMENT_JOIN = `LEFT JOIN material_received_information rc
+  ON rc.id::text = NULLIF(m.quality_information->>'child_mrid', '')`;
 
 const toPagination = (page, pageSize, totalItems) => {
   const totalPages = Math.max(1, Math.ceil(totalItems / pageSize));
@@ -434,6 +473,10 @@ class PurchaseAdminService {
 
     if (query.state === "in_transit") filters.add("m.status = 'Dispatched'");
     else if (query.state === "received") filters.add(IS_RECEIVED);
+    else if (RECEIPT_STAGE_FILTERS[query.state]) {
+      // The stage reads the replacement row, so this filter needs that join (added in the query below)
+      filters.add(`${RECEIPT_STAGE} = :v`, RECEIPT_STAGE_FILTERS[query.state]);
+    }
 
     if (query.quality === "pending") filters.add(`${IS_RECEIVED} AND m.quality_information->>'status' IS NULL`);
     else if (query.quality === "okay") filters.add("m.quality_information->>'status' = 'Okay'");
@@ -449,6 +492,7 @@ class PurchaseAdminService {
         to_char(${RECEIVE_PLANNED_DATE}, 'YYYY-MM-DD') AS po_material_receive_date,
         p.accounts_info->'po_information_from_tally'->>'orderno' AS po_order_no,
         ${RECEIPT_STATE} AS receipt_state,
+        ${RECEIPT_STAGE} AS receipt_stage,
         m.quality_information->>'status' AS quality_status,
         ${PLANNED_DATE_SUSPECT} AS planned_date_suspect,
         ${LATE_DAYS} AS late_days,
@@ -456,6 +500,7 @@ class PurchaseAdminService {
       FROM material_received_information m
       JOIN purchases p ON p.id = m.purchase_id
       LEFT JOIN vendors_data v ON v.id = p.vendor_id
+      ${RECEIPT_REPLACEMENT_JOIN}
       ${filters.where}`;
 
     return runPagedQuery(selectSql, filters, paging, "ORDER BY created_at DESC, id DESC");
