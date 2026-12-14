@@ -57,6 +57,20 @@ END)`;
 const SENT_FOR_PO_AT = `(NULLIF(p.accounts_info->>'sent_for_po_at', ''))::timestamptz`;
 const PO_COMPLETED_AT = `((NULLIF(p.accounts_info->>'po_completed_at', ''))::timestamp AT TIME ZONE 'UTC')`;
 
+// Dropdown lists for the filter bars (vendors, buyers, materials, purities); never filtered
+const FILTER_OPTIONS_SQL = `SELECT
+     COALESCE((SELECT json_agg(json_build_object('id', v.id, 'name', v.vendor_name) ORDER BY v.vendor_name)
+       FROM vendors_data v WHERE EXISTS (SELECT 1 FROM purchases p WHERE p.vendor_id = v.id)), '[]') AS vendors,
+     COALESCE((SELECT json_agg(DISTINCT p.purchased_by) FROM purchases p
+       WHERE NULLIF(trim(p.purchased_by), '') IS NOT NULL), '[]') AS buyers,
+     COALESCE((SELECT json_agg(DISTINCT trim(p.material)) FROM purchases p
+       WHERE NULLIF(trim(p.material), '') IS NOT NULL), '[]') AS materials,
+     -- Distinct purities, lowest first (numeric values before any non-numeric text)
+     COALESCE((SELECT json_agg(x.purity ORDER BY x.num NULLS LAST, x.purity)
+       FROM (SELECT DISTINCT trim(p.purity) AS purity,
+               CASE WHEN trim(p.purity) ~ '^[0-9]+(\\.[0-9]+)?$' THEN trim(p.purity)::numeric END AS num
+             FROM purchases p WHERE NULLIF(trim(p.purity), '') IS NOT NULL) x), '[]') AS purities`;
+
 const PO_STAGE = `(CASE
   WHEN p.order_status = 'Order Complete' THEN 'Completed'
   WHEN p.accounts_info ? 'po_completed_at' AND COALESCE(agg.consignments, 0) > 0 THEN 'Receiving'
@@ -183,6 +197,12 @@ const runPagedQuery = async (selectSql, filters, paging, orderBy) => {
 };
 
 class PurchaseAdminService {
+  /** Only the filter dropdown lists (for screens that do not load the whole overview) */
+  async getFilterOptions() {
+    const { rows } = await pool.query(FILTER_OPTIONS_SQL);
+    return rows[0];
+  }
+
   async getOverview(query = {}) {
     const scope = poScope(query);
     const [poResult, consignmentResult, replacementResult, filterResult, materialResult] = await Promise.all([
@@ -195,6 +215,12 @@ class PurchaseAdminService {
            COUNT(*) FILTER (WHERE stage = 'PO Created') AS po_created,
            COUNT(*) FILTER (WHERE stage = 'Receiving') AS receiving,
            COUNT(*) FILTER (WHERE stage = 'Completed') AS completed,
+           COALESCE(SUM(quantity), 0) AS total_ordered_mt,
+           COALESCE(SUM(quantity) FILTER (WHERE stage = 'Draft'), 0) AS draft_mt,
+           COALESCE(SUM(quantity) FILTER (WHERE stage = 'Awaiting PO'), 0) AS awaiting_po_mt,
+           COALESCE(SUM(quantity) FILTER (WHERE stage = 'PO Created'), 0) AS po_created_mt,
+           COALESCE(SUM(quantity) FILTER (WHERE stage = 'Receiving'), 0) AS receiving_mt,
+           COALESCE(SUM(quantity) FILTER (WHERE stage = 'Completed'), 0) AS completed_mt,
            MIN(sent_for_po_at) FILTER (WHERE stage = 'Awaiting PO') AS oldest_awaiting_po_at,
            COALESCE(SUM(quantity) FILTER (WHERE stage <> 'Completed'), 0) AS open_ordered_mt,
            COALESCE(SUM(received_mt) FILTER (WHERE stage <> 'Completed'), 0) AS open_received_mt,
@@ -216,6 +242,15 @@ class PurchaseAdminService {
            COUNT(*) FILTER (WHERE m.quality_information->>'status' = 'Not Okay') AS quality_not_okay,
            COUNT(*) FILTER (WHERE ${HAS_TALLY_RECEIVING}) AS tally_entered,
            COUNT(*) FILTER (WHERE ${IS_RECEIVED} AND NOT ${HAS_TALLY_RECEIVING}) AS tally_awaiting,
+           COALESCE(SUM(m.material_received_qty_mt)
+             FILTER (WHERE ${IS_RECEIVED} AND m.quality_information->>'status' IS NULL), 0) AS quality_pending_mt,
+           COALESCE(SUM(m.material_received_qty_mt)
+             FILTER (WHERE m.quality_information->>'status' = 'Okay'), 0) AS quality_okay_mt,
+           COALESCE(SUM(m.material_received_qty_mt)
+             FILTER (WHERE m.quality_information->>'status' = 'Not Okay'), 0) AS quality_not_okay_mt,
+           COALESCE(SUM(m.material_received_qty_mt) FILTER (WHERE ${HAS_TALLY_RECEIVING}), 0) AS tally_entered_mt,
+           COALESCE(SUM(m.material_received_qty_mt)
+             FILTER (WHERE ${IS_RECEIVED} AND NOT ${HAS_TALLY_RECEIVING}), 0) AS tally_awaiting_mt,
            COALESCE(SUM(${TALLY_AMOUNT}), 0) AS tally_amount,
            COALESCE(SUM(${jsonNumber(`${TALLY_CN_DN}->>'credit_debit_note_amount'`)})
              FILTER (WHERE ${TALLY_CN_DN}->>'document_type' ILIKE 'credit%'), 0) AS tally_credit_notes,
@@ -241,20 +276,7 @@ class PurchaseAdminService {
          ) r`,
         scope.params
       ),
-      pool.query(
-        `SELECT
-           COALESCE((SELECT json_agg(json_build_object('id', v.id, 'name', v.vendor_name) ORDER BY v.vendor_name)
-             FROM vendors_data v WHERE EXISTS (SELECT 1 FROM purchases p WHERE p.vendor_id = v.id)), '[]') AS vendors,
-           COALESCE((SELECT json_agg(DISTINCT p.purchased_by) FROM purchases p
-             WHERE NULLIF(trim(p.purchased_by), '') IS NOT NULL), '[]') AS buyers,
-           COALESCE((SELECT json_agg(DISTINCT trim(p.material)) FROM purchases p
-             WHERE NULLIF(trim(p.material), '') IS NOT NULL), '[]') AS materials,
-           -- Distinct purities, lowest first (numeric values before any non-numeric text)
-           COALESCE((SELECT json_agg(x.purity ORDER BY x.num NULLS LAST, x.purity)
-             FROM (SELECT DISTINCT trim(p.purity) AS purity,
-                     CASE WHEN trim(p.purity) ~ '^[0-9]+(\\.[0-9]+)?$' THEN trim(p.purity)::numeric END AS num
-                   FROM purchases p WHERE NULLIF(trim(p.purity), '') IS NOT NULL) x), '[]') AS purities`
-      ),
+      pool.query(FILTER_OPTIONS_SQL),
       // Same rules as open_pending_mt, split by material: the rows add up to the card's total
       pool.query(
         `SELECT
@@ -286,6 +308,7 @@ class PurchaseAdminService {
     return {
       purchase_orders: {
         total: n(po.total_pos),
+        total_ordered_mt: n(po.total_ordered_mt),
         open: n(po.open_pos),
         open_ordered_mt: n(po.open_ordered_mt),
         open_received_mt: n(po.open_received_mt),
@@ -305,6 +328,14 @@ class PurchaseAdminService {
           receiving: n(po.receiving),
           completed: n(po.completed),
         },
+        // Ordered MT of the POs in each stage
+        stages_mt: {
+          draft: n(po.draft_mt),
+          awaiting_po: n(po.awaiting_po_mt),
+          po_created: n(po.po_created_mt),
+          receiving: n(po.receiving_mt),
+          completed: n(po.completed_mt),
+        },
       },
       consignments: {
         in_transit_count: n(consignment.in_transit_count),
@@ -312,6 +343,9 @@ class PurchaseAdminService {
         quality_pending: n(consignment.quality_pending),
         quality_okay: n(consignment.quality_okay),
         quality_not_okay: n(consignment.quality_not_okay),
+        quality_pending_mt: n(consignment.quality_pending_mt),
+        quality_okay_mt: n(consignment.quality_okay_mt),
+        quality_not_okay_mt: n(consignment.quality_not_okay_mt),
       },
       replacements: {
         total: n(replacement.total),
@@ -322,6 +356,8 @@ class PurchaseAdminService {
       tally: {
         entered: n(consignment.tally_entered),
         awaiting: n(consignment.tally_awaiting),
+        entered_mt: n(consignment.tally_entered_mt),
+        awaiting_mt: n(consignment.tally_awaiting_mt),
         amount: n(consignment.tally_amount),
         credit_notes: n(consignment.tally_credit_notes),
         debit_notes: n(consignment.tally_debit_notes),
@@ -538,13 +574,15 @@ class PurchaseAdminService {
     const scope = poScope(query);
     const [poResult, consignmentResult, replacementResult] = await Promise.all([
       pool.query(
-        `SELECT p.id, p.created_at, ${SENT_FOR_PO_AT} AS sent_for_po_at, ${PO_COMPLETED_AT} AS po_completed_at
+        `SELECT p.id, p.created_at, ${SENT_FOR_PO_AT} AS sent_for_po_at, ${PO_COMPLETED_AT} AS po_completed_at,
+                p.quantity AS qty
          FROM purchases p
          WHERE ${scope.sql}`,
         scope.params
       ),
       pool.query(
         `SELECT m.id, m.purchase_id, m.status, m.material_received_actual_date,
+                COALESCE(m.material_received_qty_mt, m.dispatched_quantity) AS qty,
                 p.created_at AS po_created_at,
                 to_char(${RECEIVE_PLANNED_DATE}, 'YYYY-MM-DD') AS po_material_receive_date,
                 m.quality_information->>'status' AS quality_status,
@@ -556,6 +594,7 @@ class PurchaseAdminService {
       ),
       pool.query(
         `SELECT m.id, m.purchase_id, m.material_received_actual_date,
+                m.material_received_qty_mt AS qty,
                 ${REPLACEMENT_PLANNED_DATE} AS planned_date,
                 m.replacement_material_information->'inhouse_replacement_info'->>'material_receive_date_actual'
                   AS inhouse_received_at,
