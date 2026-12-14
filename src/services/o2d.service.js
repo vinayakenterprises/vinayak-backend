@@ -9796,7 +9796,12 @@ class O2dService {
     SELECT t.total, g.*
     FROM (SELECT COUNT(*)::int AS total FROM grouped) t
     LEFT JOIN LATERAL (
-      SELECT * FROM grouped
+      SELECT gr.*,
+        (SELECT COUNT(*) FROM public.sales_orders s
+          WHERE s.client_name = gr.client_name AND s.delivery_date IS NOT NULL) AS dispatched_orders,
+        (SELECT COALESCE(SUM(s.quantity_mt), 0) * 1000 FROM public.sales_orders s
+          WHERE s.client_name = gr.client_name AND s.delivery_date IS NOT NULL) AS delivered_qty_kg
+      FROM grouped gr
       ORDER BY client_name
       LIMIT $3 OFFSET $4
     ) g ON true;
@@ -9814,6 +9819,8 @@ class O2dService {
         .map((r) => ({
           clientName: r.client_name,
           totalOrders: Number(r.total_orders),
+          dispatchedOrders: Number(r.dispatched_orders),
+          deliveredQtyKg: Number(r.delivered_qty_kg),
           cnCount: Number(r.cn_count),
           cnTotalQty: Number(r.cn_total_qty),
           dnCount: Number(r.dn_count),
