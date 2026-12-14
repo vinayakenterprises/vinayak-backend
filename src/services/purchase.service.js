@@ -10,6 +10,7 @@ import uploadFileToS3 from "../utils/helpers/uploadSOToS3.js";
 import { BadRequestError, NotFoundError } from "../errors/customErrors.js";
 import { toPlannedDueAt, toReceivedAt } from "../utils/helpers/purchaseDates.js";
 import { cnDnSql } from "../utils/helpers/purchaseCnDn.js";
+import { paymentSql } from "../utils/helpers/purchasePayment.js";
 import { createNotification } from "./notification.service.js";
 import { emitToUser } from "../utils/socket.js";
 import {
@@ -53,50 +54,15 @@ const ORDER_COMPLETE = PURCHASE_ORDER_STAGES.complete_order_receive_stage;
 // Payment is due this many calendar days after the MR date
 const PAYMENT_TAT_DAYS = 4;
 
-// Invoice value: only Tally's purchase voucher amount; NULL until Tally sends it
-const PAYMENT_TALLY_AMOUNT = jsonNumber("mr.purchase_details_tally->'receiving_details'->>'amount'");
-
-// Tally CN/DN note: under cn_dn_details when that is an object, else at the top level
-const PAYMENT_TALLY_NOTE = `(CASE
-  WHEN jsonb_typeof(mr.purchase_details_tally->'cn_dn_details') = 'object'
-    THEN mr.purchase_details_tally->'cn_dn_details'->'cn_dn_details_from_tally'
-  ELSE mr.purchase_details_tally->'cn_dn_details_from_tally'
-END)`;
-const PAYMENT_NOTE_TYPE = `BTRIM(COALESCE(${PAYMENT_TALLY_NOTE}->>'document_type', ''))`;
-const PAYMENT_NOTE_IS_CREDIT = `(${PAYMENT_NOTE_TYPE} ~* 'credit' OR ${PAYMENT_NOTE_TYPE} ~* '^cn\\y' OR ${PAYMENT_NOTE_TYPE} ~* '^c/n\\y')`;
-const PAYMENT_NOTE_AMOUNT = `COALESCE(${jsonNumber(`${PAYMENT_TALLY_NOTE}->>'credit_debit_note_amount'`)}, 0)`;
-
-// Payments made: entries are numbers, numeric strings or { amount } / { value } objects
-const PAYMENT_TOTAL_PAID = `COALESCE((
-  SELECT SUM(COALESCE(CASE jsonb_typeof(e)
-    WHEN 'number' THEN (e #>> '{}')::numeric
-    WHEN 'string' THEN ${jsonNumber("e #>> '{}'")}
-    WHEN 'object' THEN ${jsonNumber("COALESCE(e->>'amount', e->>'value')")}
-  END, 0))
-  FROM jsonb_array_elements(
-    CASE WHEN jsonb_typeof(mr.payment_history) = 'array' THEN mr.payment_history ELSE '[]'::jsonb END
-  ) e
-), 0)`;
-
-// Balance = invoice value + CN - DN - TDS - payments; this is everything after the invoice value
-const PAYMENT_BALANCE_ADJUSTMENTS = `(
-  COALESCE(mr.cn, 0) + (CASE WHEN ${PAYMENT_NOTE_IS_CREDIT} THEN ${PAYMENT_NOTE_AMOUNT} ELSE 0 END)
-  - COALESCE(mr.dn, 0)
-  - (CASE WHEN ${PAYMENT_NOTE_TYPE} <> '' AND NOT ${PAYMENT_NOTE_IS_CREDIT} THEN ${PAYMENT_NOTE_AMOUNT} ELSE 0 END)
-  - COALESCE(mr.tds, 0)
-  - ${PAYMENT_TOTAL_PAID}
-)`;
-
-// ---------- Purchase Summary: paid / unpaid ----------
-// Balance of a receipt; NULL until Tally sends the invoice amount
-const PAYMENT_BALANCE = `(${PAYMENT_TALLY_AMOUNT} + ${PAYMENT_BALANCE_ADJUSTMENTS})`;
-// Balance is known and nothing is left to pay (overpaid counts too)
-const BALANCE_CLEARED = `COALESCE(ROUND(${PAYMENT_BALANCE}, 2) <= 0, false)`;
-// Marked paid by hand (an automatic stamp has auto = true)
-const MANUALLY_PAID = `(mr.paid_info IS NOT NULL AND mr.paid_info->>'auto' IS DISTINCT FROM 'true')`;
-// Paid = marked by hand, or the balance is cleared. Decided from the data, so a balance
-// that reaches 0 by any route (payment, TDS, CN/DN or invoice amount from Tally) counts
-const IS_PAID = `(${MANUALLY_PAID} OR ${BALANCE_CLEARED})`;
+// Balance, paid and the rest of the payment rules (shared with the admin receiving stage)
+const {
+  tallyAmount: PAYMENT_TALLY_AMOUNT,
+  adjustments: PAYMENT_BALANCE_ADJUSTMENTS,
+  balance: PAYMENT_BALANCE,
+  balanceCleared: BALANCE_CLEARED,
+  manuallyPaid: MANUALLY_PAID,
+  isPaid: IS_PAID,
+} = paymentSql("mr");
 
 // Planned receive date of a consignment: the date on the PO, else the row's planned date (IST)
 const RECEIVE_PLANNED_DATE = `COALESCE(p.material_receive_date, ${istDate("m.material_received_planned_date")})`;
