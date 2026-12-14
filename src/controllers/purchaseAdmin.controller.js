@@ -1,26 +1,42 @@
 import purchaseAdminService from "../services/purchaseAdmin.service.js";
 
 // Same users who get the Admin dashboard in the frontend (App.jsx)
-const ADMIN_ACCESS = [
+export const ADMIN_ACCESS = [
   { role: "admin", department: "admin" },
   { role: "md", department: "management" },
 ];
+// Purchase Executive: the Purchase Orders and Material Receiving tabs of their console
+export const PURCHASE_EXECUTIVE_ACCESS = [{ role: "purchase executive", department: "purchase" }];
 
 class PurchaseAdminController {
-  // Middleware: only Admin / MD may read purchase reporting
-  requireAdmin = (req, res, next) => {
-    const role = String(req.user?.role || "").toLowerCase();
-    const department = String(req.user?.department || "").toLowerCase();
-    const allowed = ADMIN_ACCESS.some((a) => a.role === role && a.department === department);
-    if (!allowed) {
-      return res.status(403).json({ status: "fail", message: "Admin access required" });
+  // Middleware factory: only the given role + department pairs may read purchase reporting
+  requireRoles =
+    (...accessLists) =>
+    (req, res, next) => {
+      const role = String(req.user?.role || "").toLowerCase();
+      const department = String(req.user?.department || "").toLowerCase();
+      const allowed = accessLists.flat().some((a) => a.role === role && a.department === department);
+      if (!allowed) {
+        return res.status(403).json({ status: "fail", message: "You do not have access to this report" });
+      }
+      return next();
+    };
+
+  // Admin / MD only
+  requireAdmin = this.requireRoles(ADMIN_ACCESS);
+
+  getFilterOptions = async (req, res, next) => {
+    try {
+      const data = await purchaseAdminService.getFilterOptions();
+      return res.status(200).json({ status: "success", data });
+    } catch (error) {
+      next(error);
     }
-    return next();
   };
 
   getOverview = async (req, res, next) => {
     try {
-      const data = await purchaseAdminService.getOverview();
+      const data = await purchaseAdminService.getOverview(req.query || {});
       return res.status(200).json({ status: "success", data });
     } catch (error) {
       next(error);
@@ -29,7 +45,7 @@ class PurchaseAdminController {
 
   getTatInputs = async (req, res, next) => {
     try {
-      const data = await purchaseAdminService.getTatInputs();
+      const data = await purchaseAdminService.getTatInputs(req.query || {});
       return res.status(200).json({ status: "success", data });
     } catch (error) {
       next(error);
